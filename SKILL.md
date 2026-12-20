@@ -3,7 +3,7 @@ name: repo-qa
 description: Answer project and repository questions using source code, Multica workspace docs, Git history and issues. Trace behavior, design decisions and incidents with citations, including when only local Git is available.
 compatibility: Local Git or an authorized repository reader. Multica knowledge and issue access are optional.
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
 ---
 
 # Repo QA
@@ -26,7 +26,7 @@ metadata:
 | 何时改变、是否发生过、修复是否生效 | Git 历史、已关闭的 Issue 和复盘 | 核对实际变更、目标版本及回归测试 |
 
 - 复合问题按子问题选来源。例如“休眠后还重连吗，为什么”分别核对重连路径和设计原因。用文档中的术语找到符号，再用符号、配置键或提交号反查记录。
-- 查实现和 Git 历史时读 [源码与历史取证](references/source-tracing.md)。查业务背景、知识库或 Issue 时读 [Multica 只读查询](references/knowledge-retrieval.md)。只打开与问题相关的资料。
+- 查实现和 Git 历史时读 [源码与历史取证](references/source-tracing.md)。查业务背景、知识库或 Issue 时，按 [项目知识与历史记录检索](references/knowledge-retrieval.md) 使用运行环境已有的只读能力。
 - 没有可用知识库时，从仓库文档、源码、测试和本地提交记录继续。缺少决策记录时明确原因待确认，避免把根据实现推测的意图写成团队结论。
 
 ## 3. 回答并标明依据
