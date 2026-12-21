@@ -1,61 +1,142 @@
-"""Collect a read-only inventory for the local repositories of one project."""
+"""Collect a read-only structural inventory for the local repositories of one project."""
+
+from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 
-BUILD_FILES = {"Android.bp", "Android.mk", "CMakeLists.txt", "Makefile", "common.mk",
-               "Cargo.toml", "go.mod", "package.json", "pyproject.toml", "build.gradle",
-               "build.gradle.kts", "pom.xml", "BUILD", "WORKSPACE"}
+from git_common import (
+    add_repo_binding_args,
+    git,
+    load_repo_specs,
+    resolve_commit,
+    resolve_repo_root,
+)
+
+BUILD_FILES = {
+    "Android.bp",
+    "Android.mk",
+    "CMakeLists.txt",
+    "Makefile",
+    "common.mk",
+    "Cargo.toml",
+    "go.mod",
+    "package.json",
+    "pyproject.toml",
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
+    "BUILD",
+    "WORKSPACE",
+    "meson.build",
+    "Kconfig",
+}
+
+INTERFACE_EXTS = {".proto", ".aidl", ".thrift", ".fbs", ".capnp", ".graphql", ".gql", ".avsc"}
+INTERFACE_FILENAMES = {
+    "openapi.yaml",
+    "openapi.yml",
+    "openapi.json",
+    "swagger.yaml",
+    "swagger.yml",
+    "swagger.json",
+}
+HEADER_EXTS = {".h", ".hpp", ".hh"}
+API_DIR_NAMES = {"include", "api", "interface", "interfaces", "protocol", "protocols", "idl"}
 
 
-def git(repo, *args):
-    result = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(repo), *args],
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none",
-             "GIT_OPTIONAL_LOCKS": "0"},
-        capture_output=True, timeout=45,
-    )
-    if result.returncode:
-        raise ValueError(result.stderr.decode("utf-8", "replace").strip() or "Git query failed")
-    return result.stdout.decode("utf-8", "replace")
+def _is_interface_file(path: str) -> bool:
+    lower = path.lower()
+    parts = lower.split("/")
+    filename = parts[-1]
+    suffix = Path(filename).suffix
+    if suffix in INTERFACE_EXTS or filename in INTERFACE_FILENAMES:
+        return True
+    if suffix in HEADER_EXTS and any(seg in API_DIR_NAMES for seg in parts[:-1]):
+        return True
+    return False
 
 
-def inspect(repo, ref):
-    repo = Path(repo).resolve(strict=True)
-    root = Path(git(repo, "rev-parse", "--show-toplevel").strip()).resolve()
-    if root != repo:
-        raise ValueError("Expected the root of a Git checkout")
-    sha = git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").strip()
-    files = git(repo, "ls-tree", "-r", "-z", "--name-only", sha).split("\0")[:-1]
-    hints = [path for path in files if path.split("/")[-1] in BUILD_FILES
-             or path.lower().endswith(("readme.md", "architecture.md"))]
+def _language_bucket(path: str) -> str:
+    filename = path.split("/")[-1]
+    suffix = Path(filename).suffix.lower()
+    if suffix:
+        return suffix
+    return filename if filename in BUILD_FILES or filename == "Dockerfile" else "<no_ext>"
+
+
+def inspect(repo_path: str | Path, ref: str) -> dict[str, object]:
+    """Inspect a repository at a fixed ref and return structural hints for Wiki planning."""
+    repo = resolve_repo_root(repo_path)
+    sha = resolve_commit(repo, ref)
+    raw_files = git(repo, "ls-tree", "-r", "-z", "--name-only", sha).split("\0")
+    files = [path for path in raw_files if path]
+
+    hints = [
+        path
+        for path in files
+        if path.split("/")[-1] in BUILD_FILES
+        or path.lower().endswith(("readme.md", "architecture.md"))
+    ]
+    interfaces = [path for path in files if _is_interface_file(path)]
     roots = sorted({path.split("/", 1)[0] for path in files if "/" in path})
-    return {"commit": sha, "file_count": len(files), "directories": roots[:100],
-            "entry_files": hints[:100], "hints_truncated": max(len(hints), len(roots)) > 100}
+
+    ext_counts = Counter(_language_bucket(path) for path in files)
+    top_languages = [{"ext": ext, "count": count} for ext, count in ext_counts.most_common(15)]
+
+    dir_counts: Counter[str] = Counter()
+    for path in files:
+        parts = path.split("/")
+        if len(parts) == 1:
+            dir_counts["<root>"] += 1
+        elif len(parts) == 2:
+            dir_counts[parts[0]] += 1
+        else:
+            dir_counts[f"{parts[0]}/{parts[1]}"] += 1
+    dir_summary = [
+        {"dir": dirname, "files": count}
+        for dirname, count in sorted(dir_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:100]
+    ]
+
+    return {
+        "commit": sha,
+        "file_count": len(files),
+        "directories": roots[:100],
+        "entry_files": hints[:100],
+        "hints_truncated": max(len(hints), len(roots)) > 100,
+        "top_languages": top_languages,
+        "interface_files": interfaces[:100],
+        "interface_files_truncated": len(interfaces) > 100,
+        "directory_summary": dir_summary,
+        "directory_summary_truncated": len(dir_counts) > 100,
+    }
 
 
-def main():
+def main() -> int:
+    """CLI entrypoint for collecting repository inventory."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", nargs=3, action="append", required=True,
-                        metavar=("ALIAS", "ROOT", "REF"), help="Repeat once per local checkout")
+    add_repo_binding_args(parser)
     args = parser.parse_args()
-    repositories = {}
+    specs = load_repo_specs(parser, args.manifest, args.repo)
+
+    repositories: list[dict[str, object]] = []
     failed = False
-    for alias, root, ref in args.repo:
-        if not alias.strip() or alias.casefold() in repositories:
-            parser.error("Each repository needs a unique nonempty alias")
-        item = {"alias": alias, "ref": ref}
-        repositories[alias.casefold()] = item
+    for spec in specs:
+        item: dict[str, object] = {"alias": spec["alias"], "ref": spec["ref"]}
+        if "role" in spec:
+            item["role"] = spec["role"]
         try:
-            item.update(inspect(root, ref))
+            item.update(inspect(spec["root"], spec["ref"]))
         except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
             item["error"] = str(exc)
             failed = True
-    print(json.dumps({"repositories": list(repositories.values())}, indent=2))
+        repositories.append(item)
+
+    print(json.dumps({"repositories": repositories}, indent=2, ensure_ascii=False))
     return 1 if failed else 0
 
 

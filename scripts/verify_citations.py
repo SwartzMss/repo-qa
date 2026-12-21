@@ -1,0 +1,496 @@
+"""Verify source citations, frontmatter paths, and Mermaid diagram syntax in Wiki markdown."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any
+
+from git_common import (
+    add_repo_binding_args,
+    commit_exists,
+    git,
+    load_repo_specs,
+    normalize_rel_path,
+    parse_frontmatter,
+    resolve_commit,
+    resolve_repos,
+    run_git,
+)
+
+CITATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"([A-Za-z0-9_.-]+)@([0-9a-fA-F]{7,40}):([^\s`\"'<>|]+?):L?(\d+)(?:-L?(\d+))?"
+    r"(?=$|[\s`\"'*~,.;:)\]}>|，。；、）])"
+)
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+
+MERMAID_HEADERS = {
+    "flowchart",
+    "graph",
+    "sequenceDiagram",
+    "stateDiagram",
+    "stateDiagram-v2",
+    "classDiagram",
+    "erDiagram",
+    "gantt",
+    "pie",
+    "gitGraph",
+    "journey",
+    "mindmap",
+    "timeline",
+    "quadrantChart",
+    "xychart-beta",
+    "sankey-beta",
+    "block-beta",
+    "packet-beta",
+    "architecture-beta",
+    "C4Context",
+    "C4Container",
+    "C4Component",
+    "C4Deployment",
+}
+SEQ_BLOCK_OPEN_RE = re.compile(r"^(alt|opt|loop|par|critical|break|rect|box)\b")
+FLOW_UNQUOTED_PAREN_RE = re.compile(r"\[[^\]\"]*[()][^\]\"]*\]")
+
+
+def _lint_mermaid_block(block_lines: list[str], start_line: int, page_label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    meaningful: list[tuple[int, str]] = []
+    for offset, raw in enumerate(block_lines):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("%%"):
+            continue
+        meaningful.append((start_line + offset, stripped))
+
+    if not meaningful:
+        errors.append({"page": page_label, "line": start_line, "type": "mermaid", "message": "Empty mermaid block"})
+        return errors, warnings
+
+    header_line, header_text = meaningful[0]
+    header_kw = header_text.split()[0]
+    if header_kw not in MERMAID_HEADERS:
+        errors.append(
+            {
+                "page": page_label,
+                "line": header_line,
+                "type": "mermaid",
+                "message": f"Unrecognized Mermaid diagram type '{header_kw}'",
+            }
+        )
+        return errors, warnings
+
+    is_flowchart = header_kw in {"flowchart", "graph"}
+    is_sequence = header_kw == "sequenceDiagram"
+    block_depth = 0
+
+    for line_no, text in meaningful[1:]:
+        code_part = text.split("%%", 1)[0].strip()
+        if not code_part:
+            continue
+
+        if code_part.count('"') % 2 != 0:
+            errors.append(
+                {
+                    "page": page_label,
+                    "line": line_no,
+                    "type": "mermaid",
+                    "message": "Unclosed double quote in Mermaid statement",
+                }
+            )
+
+        if is_flowchart:
+            if code_part.startswith("subgraph ") or code_part == "subgraph":
+                block_depth += 1
+            elif code_part == "end":
+                block_depth -= 1
+            if FLOW_UNQUOTED_PAREN_RE.search(code_part):
+                warnings.append(
+                    {
+                        "page": page_label,
+                        "line": line_no,
+                        "type": "mermaid",
+                        "message": "Node label brackets [...] contain unquoted parentheses; quote the label for safety",
+                    }
+                )
+        elif is_sequence:
+            if SEQ_BLOCK_OPEN_RE.match(code_part):
+                block_depth += 1
+            elif code_part == "end":
+                block_depth -= 1
+
+        if block_depth < 0:
+            errors.append(
+                {
+                    "page": page_label,
+                    "line": line_no,
+                    "type": "mermaid",
+                    "message": "Unexpected 'end' without matching block opener",
+                }
+            )
+            block_depth = 0
+
+    if block_depth > 0:
+        errors.append(
+            {
+                "page": page_label,
+                "line": start_line,
+                "type": "mermaid",
+                "message": f"Unclosed Mermaid block(s): missing {block_depth} 'end' statement(s)",
+            }
+        )
+
+    return errors, warnings
+
+
+class _RepoObjectCache:
+    """Cache Git commit checks, file line counts, and path existence checks across citations."""
+
+    def __init__(self, resolved_repos: dict[str, dict[str, Any]]) -> None:
+        self.resolved_repos = resolved_repos
+        self._commit_cache: dict[tuple[str, str], str | None] = {}
+        self._line_count_cache: dict[tuple[str, str, str], int | None] = {}
+        self._path_exists_cache: dict[tuple[str, str, str], bool] = {}
+
+    def check_commit(self, alias: str, sha: str) -> tuple[Path | None, str | None, str | None]:
+        key = alias.casefold()
+        repo_info = self.resolved_repos.get(key)
+        if repo_info is None:
+            return None, None, f"Unknown repository alias '{alias}'"
+        if "error" in repo_info:
+            return None, None, f"Repository '{alias}' unavailable: {repo_info['error']}"
+
+        root: Path = repo_info["resolved_root"]
+        cache_key = (key, sha)
+        if cache_key not in self._commit_cache:
+            if not commit_exists(root, sha):
+                self._commit_cache[cache_key] = None
+            else:
+                try:
+                    self._commit_cache[cache_key] = resolve_commit(root, sha)
+                except (ValueError, subprocess.TimeoutExpired):
+                    self._commit_cache[cache_key] = None
+
+        full_sha = self._commit_cache[cache_key]
+        if full_sha is None:
+            return root, None, f"Commit '{sha}' not found in repository '{alias}'"
+        return root, full_sha, None
+
+    def path_exists(self, alias: str, root: Path, full_sha: str, rel_path: str) -> bool:
+        clean = normalize_rel_path(rel_path)
+        cache_key = (alias.casefold(), full_sha, clean)
+        if cache_key not in self._path_exists_cache:
+            if clean == "":
+                self._path_exists_cache[cache_key] = True
+            else:
+                res = run_git(root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", full_sha, "--", clean)
+                self._path_exists_cache[cache_key] = res.returncode == 0 and bool(res.stdout.strip(b"\0"))
+        return self._path_exists_cache[cache_key]
+
+    def line_count(self, alias: str, root: Path, full_sha: str, rel_path: str) -> int | None:
+        clean = normalize_rel_path(rel_path)
+        cache_key = (alias.casefold(), full_sha, clean)
+        if cache_key not in self._line_count_cache:
+            res = run_git(root, "cat-file", "-t", f"{full_sha}:{clean}")
+            if res.returncode != 0 or res.stdout.decode("utf-8", "replace").strip() != "blob":
+                self._line_count_cache[cache_key] = None
+            else:
+                content = git(root, "show", f"{full_sha}:{clean}")
+                self._line_count_cache[cache_key] = len(content.splitlines())
+        return self._line_count_cache[cache_key]
+
+
+def _verify_frontmatter(
+    page_label: str,
+    meta: dict[str, Any],
+    fm_error: str | None,
+    require_frontmatter: bool,
+    cache: _RepoObjectCache,
+) -> tuple[dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    fm_shas: dict[str, str] = {}
+
+    if fm_error:
+        errors.append({"page": page_label, "line": 1, "type": "frontmatter", "message": fm_error})
+        return fm_shas, errors, warnings
+    if not meta:
+        if require_frontmatter:
+            errors.append({"page": page_label, "line": 1, "type": "frontmatter", "message": "Missing YAML frontmatter"})
+        return fm_shas, errors, warnings
+
+    raw_repos = meta.get("repos")
+    if isinstance(raw_repos, dict):
+        for alias, raw_sha in raw_repos.items():
+            alias_str = str(alias).strip()
+            sha_str = str(raw_sha).strip()
+            if not HEX_SHA_RE.match(sha_str):
+                errors.append(
+                    {
+                        "page": page_label,
+                        "line": 1,
+                        "type": "frontmatter",
+                        "message": f"Frontmatter repo '{alias_str}' must pin a commit SHA, got '{sha_str}'",
+                    }
+                )
+                continue
+            root, full_sha, err = cache.check_commit(alias_str, sha_str)
+            if err or root is None or full_sha is None:
+                errors.append({"page": page_label, "line": 1, "type": "frontmatter", "message": err})
+            else:
+                fm_shas[alias_str.casefold()] = full_sha
+
+    raw_watched = meta.get("watched_paths")
+    if isinstance(raw_watched, list):
+        for entry in raw_watched:
+            item = str(entry).strip()
+            if not item:
+                continue
+            if ":" in item:
+                alias_part, rel_part = item.split(":", 1)
+                alias_str = alias_part.strip()
+            elif len(fm_shas) == 1:
+                alias_str = next(iter(fm_shas.keys()))
+                rel_part = item
+            else:
+                errors.append(
+                    {
+                        "page": page_label,
+                        "line": 1,
+                        "type": "watched_path",
+                        "message": f"watched_path '{item}' requires 'alias:path' format",
+                    }
+                )
+                continue
+
+            pin_sha = fm_shas.get(alias_str.casefold())
+            repo_info = cache.resolved_repos.get(alias_str.casefold())
+            if not pin_sha or not repo_info or "resolved_root" not in repo_info:
+                errors.append(
+                    {
+                        "page": page_label,
+                        "line": 1,
+                        "type": "watched_path",
+                        "message": f"Cannot verify watched_path '{item}': missing valid pinned commit for '{alias_str}'",
+                    }
+                )
+                continue
+            if not cache.path_exists(alias_str, repo_info["resolved_root"], pin_sha, rel_part):
+                errors.append(
+                    {
+                        "page": page_label,
+                        "line": 1,
+                        "type": "watched_path",
+                        "message": f"watched_path '{item}' does not exist at {alias_str}@{pin_sha[:12]}",
+                    }
+                )
+
+    return fm_shas, errors, warnings
+
+
+def verify_markdown_file(
+    md_file: Path,
+    base_dir: Path | None,
+    require_frontmatter: bool,
+    cache: _RepoObjectCache,
+) -> dict[str, Any]:
+    """Verify frontmatter, source citations, and Mermaid blocks in a single Markdown file."""
+    page_label = md_file.relative_to(base_dir).as_posix() if base_dir else str(md_file)
+    raw_text = md_file.read_text(encoding="utf-8")
+    meta, _, fm_error = parse_frontmatter(raw_text)
+
+    fm_shas, errors, warnings = _verify_frontmatter(page_label, meta, fm_error, require_frontmatter, cache)
+
+    lines = raw_text.splitlines()
+    fm_end = 0
+    if lines and lines[0].lstrip("\ufeff").strip() == "---":
+        for idx in range(1, len(lines)):
+            if lines[idx].strip() == "---":
+                fm_end = idx + 1
+                break
+
+    fence_marker: str | None = None
+    in_mermaid = False
+    mermaid_start = 0
+    mermaid_lines: list[str] = []
+    citations_checked = 0
+    mermaid_blocks = 0
+
+    for idx in range(fm_end, len(lines)):
+        line_no = idx + 1
+        line = lines[idx]
+        fence_match = FENCE_RE.match(line)
+
+        if fence_marker is None:
+            if fence_match:
+                fence_marker = fence_match.group(1)
+                fence_info = fence_match.group(2).strip().lower()
+                if fence_info == "mermaid":
+                    in_mermaid = True
+                    mermaid_start = line_no + 1
+                    mermaid_lines = []
+                    mermaid_blocks += 1
+                continue
+        else:
+            stripped = line.strip()
+            if stripped.startswith(fence_marker[0] * len(fence_marker)) and len(stripped.rstrip(fence_marker[0])) == 0:
+                if in_mermaid:
+                    m_errs, m_warns = _lint_mermaid_block(mermaid_lines, mermaid_start, page_label)
+                    errors.extend(m_errs)
+                    warnings.extend(m_warns)
+                fence_marker = None
+                in_mermaid = False
+                mermaid_lines = []
+            elif in_mermaid:
+                mermaid_lines.append(line)
+            continue
+
+        for match in CITATION_RE.finditer(line):
+            citations_checked += 1
+            alias, sha, rel_path, start_s, end_s = match.groups()
+            start_line = int(start_s)
+            end_line = int(end_s) if end_s else start_line
+
+            root, full_sha, err = cache.check_commit(alias, sha)
+            if err or root is None or full_sha is None:
+                errors.append(
+                    {
+                        "page": page_label,
+                        "line": line_no,
+                        "type": "citation",
+                        "citation": match.group(0),
+                        "message": err,
+                    }
+                )
+                continue
+
+            pinned_sha = fm_shas.get(alias.casefold())
+            if pinned_sha and pinned_sha != full_sha:
+                warnings.append(
+                    {
+                        "page": page_label,
+                        "line": line_no,
+                        "type": "citation",
+                        "citation": match.group(0),
+                        "message": f"Citation commit {full_sha[:12]} differs from page frontmatter {pinned_sha[:12]}",
+                    }
+                )
+
+            total_lines = cache.line_count(alias, root, full_sha, rel_path)
+            if total_lines is None:
+                errors.append(
+                    {
+                        "page": page_label,
+                        "line": line_no,
+                        "type": "citation",
+                        "citation": match.group(0),
+                        "message": f"File '{rel_path}' not found at {alias}@{full_sha[:12]}",
+                    }
+                )
+                continue
+
+            if start_line < 1 or end_line < start_line or end_line > total_lines:
+                errors.append(
+                    {
+                        "page": page_label,
+                        "line": line_no,
+                        "type": "citation",
+                        "citation": match.group(0),
+                        "message": f"Line range {start_line}-{end_line} out of bounds (file has {total_lines} lines)",
+                    }
+                )
+
+    if fence_marker is not None and in_mermaid:
+        errors.append(
+            {
+                "page": page_label,
+                "line": mermaid_start - 1,
+                "type": "mermaid",
+                "message": "Unclosed Mermaid fenced code block",
+            }
+        )
+
+    return {
+        "page": page_label,
+        "citations_checked": citations_checked,
+        "mermaid_blocks": mermaid_blocks,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def main() -> int:
+    """CLI entrypoint for verifying Wiki citations, watched_paths, and Mermaid syntax."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wiki-dir", help="Wiki root directory to scan recursively for *.md files")
+    parser.add_argument("--file", action="append", help="Specific Markdown file(s) to verify")
+    parser.add_argument(
+        "--require-frontmatter",
+        action="store_true",
+        help="Treat missing YAML frontmatter on Markdown files as an error",
+    )
+    add_repo_binding_args(parser)
+    args = parser.parse_args()
+
+    if not args.wiki_dir and not args.file:
+        parser.error("Provide --wiki-dir and/or at least one --file to verify")
+
+    specs = load_repo_specs(parser, args.manifest, args.repo)
+    resolved_repos, repo_failed = resolve_repos(specs)
+    cache = _RepoObjectCache(resolved_repos)
+
+    targets: list[tuple[Path, Path | None]] = []
+    seen_paths: set[Path] = set()
+
+    if args.wiki_dir:
+        wiki_dir = Path(args.wiki_dir).resolve()
+        if not wiki_dir.is_dir():
+            parser.error(f"Wiki directory does not exist: {args.wiki_dir}")
+        for md_file in sorted(wiki_dir.rglob("*.md"), key=lambda p: p.relative_to(wiki_dir).as_posix()):
+            resolved = md_file.resolve()
+            if resolved not in seen_paths:
+                seen_paths.add(resolved)
+                targets.append((resolved, wiki_dir))
+
+    for raw_file in args.file or []:
+        file_path = Path(raw_file).resolve()
+        if not file_path.is_file():
+            parser.error(f"Markdown file does not exist: {raw_file}")
+        if file_path not in seen_paths:
+            seen_paths.add(file_path)
+            targets.append((file_path, None))
+
+    results = [
+        verify_markdown_file(md_path, base_dir, args.require_frontmatter, cache)
+        for md_path, base_dir in targets
+    ]
+    all_errors = [err for res in results for err in res["errors"]]
+    all_warnings = [warn for res in results for warn in res["warnings"]]
+
+    payload = {
+        "summary": {
+            "files_checked": len(results),
+            "citations_checked": sum(r["citations_checked"] for r in results),
+            "mermaid_blocks_checked": sum(r["mermaid_blocks"] for r in results),
+            "error_count": len(all_errors),
+            "warning_count": len(all_warnings),
+        },
+        "errors": all_errors,
+        "warnings": all_warnings,
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    if repo_failed or all_errors:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
