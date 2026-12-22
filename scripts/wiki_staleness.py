@@ -191,6 +191,36 @@ def _evaluate_page(
     return page_report
 
 
+def evaluate_wiki_staleness(
+    wiki_dir: Path,
+    resolved_repos: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate freshness for all Markdown files under wiki_dir against resolved repos."""
+    md_files = sorted(wiki_dir.rglob("*.md"), key=lambda p: p.relative_to(wiki_dir).as_posix())
+    pages = [_evaluate_page(wiki_dir, md_file, resolved_repos) for md_file in md_files]
+    counts = {
+        "total_pages": len(pages),
+        "fresh": sum(1 for p in pages if p["status"] == "fresh"),
+        "stale": sum(1 for p in pages if p["status"] == "stale"),
+        "unknown_base_commit": sum(1 for p in pages if p["status"] == "unknown_base_commit"),
+        "untracked": sum(1 for p in pages if p["status"] == "untracked"),
+        "errors": sum(
+            1
+            for p in pages
+            if p["status"] in {"error", "invalid_frontmatter", "missing_repos_metadata"}
+        ),
+    }
+    return {
+        "wiki_dir": str(wiki_dir),
+        "repositories": [
+            {k: v for k, v in info.items() if k != "resolved_root"}
+            for info in resolved_repos.values()
+        ],
+        "summary": counts,
+        "pages": pages,
+    }
+
+
 def main() -> int:
     """CLI entrypoint for checking Wiki page freshness against local Git commits."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -212,31 +242,8 @@ def main() -> int:
     )
     resolved_repos, repo_failed = resolve_repos(specs)
 
-    md_files = sorted(wiki_dir.rglob("*.md"), key=lambda p: p.relative_to(wiki_dir).as_posix())
-    pages = [_evaluate_page(wiki_dir, md_file, resolved_repos) for md_file in md_files]
-
-    counts = {
-        "total_pages": len(pages),
-        "fresh": sum(1 for p in pages if p["status"] == "fresh"),
-        "stale": sum(1 for p in pages if p["status"] == "stale"),
-        "unknown_base_commit": sum(1 for p in pages if p["status"] == "unknown_base_commit"),
-        "untracked": sum(1 for p in pages if p["status"] == "untracked"),
-        "errors": sum(
-            1
-            for p in pages
-            if p["status"] in {"error", "invalid_frontmatter", "missing_repos_metadata"}
-        ),
-    }
-
-    payload = {
-        "wiki_dir": str(wiki_dir),
-        "repositories": [
-            {k: v for k, v in info.items() if k != "resolved_root"}
-            for info in resolved_repos.values()
-        ],
-        "summary": counts,
-        "pages": pages,
-    }
+    payload = evaluate_wiki_staleness(wiki_dir, resolved_repos)
+    counts = payload["summary"]
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
     if repo_failed:

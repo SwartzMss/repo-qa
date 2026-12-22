@@ -1,9 +1,9 @@
 ---
 name: repo-qa
 description: Build and maintain an Agent-first project Wiki (using symbol-graph repo maps, staleness tracking, and strict citation/link verification) and answer single- or multi-repository questions from verified Wiki pages, fixed-commit source, Git history, and issues.
-compatibility: Local Git or an authorized repository reader. Optional Python 3.10+ (stdlib only) for inventory, PageRank repo maps, staleness checks, and citation/graph verification. External doc publishing (such as Multica) is optional.
+compatibility: Local Git or an authorized repository reader. Optional Python 3.10+ (stdlib only) for inventory, cached PageRank repo maps, staleness checks, strict citation/graph verification, and read-only stdio MCP server. External doc publishing (such as Multica) is optional.
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 # Repo QA & Agent Wiki

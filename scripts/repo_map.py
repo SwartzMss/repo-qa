@@ -1,7 +1,7 @@
 """Build an Aider-inspired symbol graph, Personalized PageRank repo map, and symbol query CLI.
 
 Reads tracked source blobs directly from pinned Git commits via batched `git cat-file --batch`
-so results are deterministic, read-only, and unaffected by dirty working trees.
+and optionally persists content-addressed (Git blob OID) parse results in SQLite via --cache-dir.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 from typing import Any
@@ -25,6 +26,8 @@ from git_common import (
     read_blobs_by_oids,
     resolve_repos,
 )
+
+PARSER_VERSION = 1
 
 SOURCE_EXTS: dict[str, str] = {
     ".py": "python",
@@ -180,10 +183,12 @@ class SymbolDef:
 @dataclass
 class IndexedFile:
     alias: str
+    root: Path
     commit: str
+    oid: str
     path: str
     language: str
-    lines: list[str]
+    lines: list[str] | None
     definitions: list[SymbolDef]
     references: set[str]
     import_stems: set[str]
@@ -191,6 +196,88 @@ class IndexedFile:
     @property
     def node_id(self) -> tuple[str, str]:
         return (self.alias, self.path)
+
+
+class _BlobParseCache:
+    """Content-addressed SQLite cache keyed by immutable Git blob OID + language + parser version."""
+
+    def __init__(self, cache_dir: Path) -> None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = cache_dir / "repo_map_cache.sqlite3"
+        self._conn = sqlite3.connect(str(self.db_path), timeout=15)
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS blob_parse (
+                oid TEXT NOT NULL,
+                language TEXT NOT NULL,
+                parser_version INTEGER NOT NULL,
+                defs_json TEXT NOT NULL,
+                refs_json TEXT NOT NULL,
+                imports_json TEXT NOT NULL,
+                PRIMARY KEY (oid, language, parser_version)
+            )
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def get_many(
+        self,
+        keys: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], tuple[list[SymbolDef], set[str], set[str]]]:
+        if not keys:
+            return {}
+        found: dict[tuple[str, str], tuple[list[SymbolDef], set[str], set[str]]] = {}
+        unique_oids = list(dict.fromkeys(oid for oid, _ in keys))
+        wanted = set(keys)
+        chunk_size = 400
+        for start in range(0, len(unique_oids), chunk_size):
+            batch = unique_oids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"SELECT oid, language, defs_json, refs_json, imports_json "
+                f"FROM blob_parse WHERE parser_version = ? AND oid IN ({placeholders})",
+                [PARSER_VERSION, *batch],
+            ).fetchall()
+            for oid, lang, defs_json, refs_json, imports_json in rows:
+                if (oid, lang) not in wanted:
+                    continue
+                defs = [SymbolDef(**item) for item in json.loads(defs_json)]
+                refs = set(json.loads(refs_json))
+                imports = set(json.loads(imports_json))
+                found[(oid, lang)] = (defs, refs, imports)
+        return found
+
+    def put_many(
+        self,
+        entries: list[tuple[str, str, list[SymbolDef], set[str], set[str]]],
+    ) -> None:
+        if not entries:
+            return
+        rows = [
+            (
+                oid,
+                lang,
+                PARSER_VERSION,
+                json.dumps(
+                    [{"name": d.name, "kind": d.kind, "line": d.line, "signature": d.signature} for d in defs]
+                ),
+                json.dumps(sorted(refs)),
+                json.dumps(sorted(imports)),
+            )
+            for oid, lang, defs, refs, imports in entries
+        ]
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO blob_parse
+                (oid, language, parser_version, defs_json, refs_json, imports_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        self._conn.commit()
 
 
 def _strip_c_comments_and_strings(text: str) -> str:
@@ -351,7 +438,8 @@ def _index_repository(
     path_prefixes: list[str],
     max_file_bytes: int,
     max_scan_files: int,
-) -> tuple[list[IndexedFile], bool]:
+    cache: _BlobParseCache | None = None,
+) -> tuple[list[IndexedFile], bool, int, int]:
     alias: str = repo_info["alias"]
     root: Path = repo_info["resolved_root"]
     sha: str = repo_info["commit"]
@@ -368,7 +456,6 @@ def _index_repository(
             continue
         candidates.append((oid, rel_path, lang))
 
-    # Prefer non-test source files if truncating massive repositories.
     truncated = len(candidates) > max_scan_files
     if truncated:
         candidates.sort(
@@ -379,21 +466,52 @@ def _index_repository(
         )
         candidates = candidates[:max_scan_files]
 
-    blob_map = read_blobs_by_oids(root, [oid for oid, _, _ in candidates])
+    cached_map = cache.get_many([(oid, lang) for oid, _, lang in candidates]) if cache else {}
+    missing_oids = [oid for oid, _, lang in candidates if (oid, lang) not in cached_map]
+    blob_map = read_blobs_by_oids(root, missing_oids) if missing_oids else {}
+
     indexed: list[IndexedFile] = []
+    to_store: list[tuple[str, str, list[SymbolDef], set[str], set[str]]] = []
+    cache_hits = 0
+    cache_misses = 0
+
     for oid, rel_path, lang in candidates:
+        cached = cached_map.get((oid, lang))
+        if cached is not None:
+            defs, refs, imports = cached
+            cache_hits += 1
+            indexed.append(
+                IndexedFile(
+                    alias=alias,
+                    root=root,
+                    commit=sha,
+                    oid=oid,
+                    path=rel_path,
+                    language=lang,
+                    lines=None,
+                    definitions=defs,
+                    references=refs,
+                    import_stems=imports,
+                )
+            )
+            continue
+
         raw_bytes = blob_map.get(oid)
         if raw_bytes is None or b"\x00" in raw_bytes:
             continue
+        cache_misses += 1
         text = raw_bytes.decode("utf-8", "replace")
         if lang == "python":
             defs, refs, imports = _extract_python(text)
         else:
             defs, refs, imports = _extract_non_python(lang, text)
+        to_store.append((oid, lang, defs, refs, imports))
         indexed.append(
             IndexedFile(
                 alias=alias,
+                root=root,
                 commit=sha,
+                oid=oid,
                 path=rel_path,
                 language=lang,
                 lines=text.splitlines(),
@@ -402,7 +520,60 @@ def _index_repository(
                 import_stems=imports,
             )
         )
-    return indexed, truncated
+
+    if cache and to_store:
+        cache.put_many(to_store)
+    return indexed, truncated, cache_hits, cache_misses
+
+
+def index_repositories(
+    resolved_repos: dict[str, dict[str, Any]],
+    *,
+    path_prefixes: list[str] | None = None,
+    max_file_bytes: int = 262_144,
+    max_scan_files: int = 3000,
+    cache_dir: Path | None = None,
+) -> tuple[list[IndexedFile], list[dict[str, Any]], bool]:
+    """Index all resolved repositories, optionally using a content-addressed SQLite cache."""
+    cache = _BlobParseCache(cache_dir) if cache_dir else None
+    all_files: list[IndexedFile] = []
+    repo_summaries: list[dict[str, Any]] = []
+    failed = False
+    prefixes = path_prefixes or []
+
+    try:
+        for info in resolved_repos.values():
+            if "error" in info:
+                repo_summaries.append({"alias": info["alias"], "error": info["error"]})
+                failed = True
+                continue
+            try:
+                indexed, truncated, hits, misses = _index_repository(
+                    info,
+                    prefixes,
+                    max_file_bytes,
+                    max_scan_files,
+                    cache=cache,
+                )
+                all_files.extend(indexed)
+                summary: dict[str, Any] = {
+                    "alias": info["alias"],
+                    "commit": info["commit"],
+                    "indexed_files": len(indexed),
+                    "scan_truncated": truncated,
+                }
+                if cache is not None:
+                    summary["cache_hits"] = hits
+                    summary["cache_misses"] = misses
+                repo_summaries.append(summary)
+            except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                repo_summaries.append({"alias": info["alias"], "error": str(exc)})
+                failed = True
+    finally:
+        if cache is not None:
+            cache.close()
+
+    return all_files, repo_summaries, failed
 
 
 def _compute_pagerank(
@@ -422,7 +593,6 @@ def _compute_pagerank(
             if len(sym.name) >= 3 and sym.name.casefold() not in GENERIC_SYMBOLS:
                 symbol_defs[sym.name].add(item.node_id)
 
-    # Ignore symbols defined in too many files (noise/boilerplate).
     symbol_defs = {name: nodes for name, nodes in symbol_defs.items() if len(nodes) <= 20}
 
     outgoing: dict[tuple[str, str], dict[tuple[str, str], float]] = {f.node_id: defaultdict(float) for f in files}
@@ -452,7 +622,6 @@ def _compute_pagerank(
         for dst_id in edges:
             in_degree[dst_id] += 1
 
-    # Personalization vector boosted by --focus matches (paths or defined symbol names).
     raw_p: dict[tuple[str, str], float] = {}
     focus_cf = [term.strip().casefold() for term in focus_terms if term.strip()]
     for item in files:
@@ -469,7 +638,6 @@ def _compute_pagerank(
     p_sum = sum(raw_p.values()) or 1.0
     personalization = {nid: val / p_sum for nid, val in raw_p.items()}
     ranks = dict(personalization)
-
     out_totals = {nid: sum(edges.values()) for nid, edges in outgoing.items()}
 
     for _ in range(iterations):
@@ -491,10 +659,27 @@ def _compute_pagerank(
     return ranks, in_degree, out_degree
 
 
-def _query_symbols(files: list[IndexedFile], symbols: list[str], max_refs: int) -> dict[str, Any]:
+def _hydrate_lines_for_items(items: list[IndexedFile]) -> None:
+    """Lazily read Git blobs for cached IndexedFile entries that need line-level snippets."""
+    by_root: dict[Path, list[IndexedFile]] = defaultdict(list)
+    for item in items:
+        if item.lines is None:
+            by_root[item.root].append(item)
+    for root, group in by_root.items():
+        blobs = read_blobs_by_oids(root, [item.oid for item in group])
+        for item in group:
+            raw = blobs.get(item.oid)
+            item.lines = raw.decode("utf-8", "replace").splitlines() if raw is not None else []
+
+
+def query_symbols(files: list[IndexedFile], symbols: list[str], max_refs: int = 50) -> dict[str, Any]:
+    """Query exact definitions and cross-file references for the requested symbol names."""
+    clean_symbols = [s.strip() for s in symbols if s.strip()]
+    need_lines = [item for item in files if any(sym in item.references for sym in clean_symbols)]
+    _hydrate_lines_for_items(need_lines)
+
     results: list[dict[str, Any]] = []
-    for query in symbols:
-        clean = query.strip()
+    for clean in clean_symbols:
         pattern = re.compile(rf"\b{re.escape(clean)}\b")
         defs_found: list[dict[str, Any]] = []
         refs_found: list[dict[str, Any]] = []
@@ -516,7 +701,7 @@ def _query_symbols(files: list[IndexedFile], symbols: list[str], max_refs: int) 
                     )
 
         for item in files:
-            if clean not in item.references:
+            if clean not in item.references or not item.lines:
                 continue
             for idx, line_text in enumerate(item.lines, start=1):
                 if (item.alias, item.path, idx) in def_locations:
@@ -549,7 +734,50 @@ def _query_symbols(files: list[IndexedFile], symbols: list[str], max_refs: int) 
     return {"queries": results}
 
 
-def _render_text_map(entries: list[dict[str, Any]]) -> str:
+def build_ranked_map(
+    files: list[IndexedFile],
+    *,
+    focus: list[str] | None = None,
+    max_files: int = 40,
+    max_lines: int = 250,
+) -> list[dict[str, Any]]:
+    """Rank indexed files via Personalized PageRank and fit skeletons within line/file budgets."""
+    ranks, in_degree, out_degree = _compute_pagerank(files, focus or [])
+    ranked_files = sorted(
+        files,
+        key=lambda f: (-ranks.get(f.node_id, 0.0), -len(f.definitions), f.alias, f.path),
+    )
+
+    map_entries: list[dict[str, Any]] = []
+    used_lines = 0
+    for item in ranked_files:
+        if len(map_entries) >= max_files or used_lines >= max_lines:
+            break
+        remaining = max_lines - used_lines
+        per_file_cap = min(len(item.definitions), max(1, remaining), 25)
+        picked_defs = item.definitions[:per_file_cap]
+        used_lines += max(1, len(picked_defs))
+        map_entries.append(
+            {
+                "alias": item.alias,
+                "commit": item.commit,
+                "path": item.path,
+                "language": item.language,
+                "rank": round(ranks.get(item.node_id, 0.0), 6),
+                "in_degree": in_degree.get(item.node_id, 0),
+                "out_degree": out_degree.get(item.node_id, 0),
+                "definitions": [
+                    {"name": d.name, "kind": d.kind, "line": d.line, "signature": d.signature}
+                    for d in picked_defs
+                ],
+                "definitions_truncated": len(item.definitions) > len(picked_defs),
+            }
+        )
+    return map_entries
+
+
+def render_text_map(entries: list[dict[str, Any]]) -> str:
+    """Format ranked repo-map entries as Aider-style compact elided skeletons."""
     blocks: list[str] = []
     for entry in entries:
         header = (
@@ -587,6 +815,10 @@ def main() -> int:
         default=[],
         help="Query exact definitions and cross-file references for symbol name(s)",
     )
+    parser.add_argument(
+        "--cache-dir",
+        help="Optional directory for persistent SQLite blob-parse cache (keyed by Git blob OID)",
+    )
     parser.add_argument("--max-files", type=int, default=40, help="Max ranked files in map output (default: 40)")
     parser.add_argument("--max-lines", type=int, default=250, help="Max total definition lines in map output")
     parser.add_argument("--max-refs", type=int, default=50, help="Max references returned per --symbol query")
@@ -601,76 +833,34 @@ def main() -> int:
     args = parser.parse_args()
 
     specs = load_repo_specs(parser, args.manifest, args.repo)
-    resolved_repos, repo_failed = resolve_repos(specs)
+    resolved_repos, resolve_failed = resolve_repos(specs)
+    cache_path = Path(args.cache_dir).resolve() if args.cache_dir else None
 
-    all_files: list[IndexedFile] = []
-    repo_summaries: list[dict[str, Any]] = []
-    for info in resolved_repos.values():
-        if "error" in info:
-            repo_summaries.append({"alias": info["alias"], "error": info["error"]})
-            continue
-        try:
-            indexed, truncated = _index_repository(
-                info,
-                args.path_prefix,
-                args.max_file_bytes,
-                args.max_scan_files,
-            )
-            all_files.extend(indexed)
-            repo_summaries.append(
-                {
-                    "alias": info["alias"],
-                    "commit": info["commit"],
-                    "indexed_files": len(indexed),
-                    "scan_truncated": truncated,
-                }
-            )
-        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-            repo_summaries.append({"alias": info["alias"], "error": str(exc)})
-            repo_failed = True
+    all_files, repo_summaries, index_failed = index_repositories(
+        resolved_repos,
+        path_prefixes=args.path_prefix,
+        max_file_bytes=args.max_file_bytes,
+        max_scan_files=args.max_scan_files,
+        cache_dir=cache_path,
+    )
+    failed = resolve_failed or index_failed
 
     if args.symbol:
         payload = {
             "repositories": repo_summaries,
-            **_query_symbols(all_files, args.symbol, args.max_refs),
+            **query_symbols(all_files, args.symbol, max_refs=args.max_refs),
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return 1 if repo_failed else 0
+        return 1 if failed else 0
 
-    ranks, in_degree, out_degree = _compute_pagerank(all_files, args.focus)
-    ranked_files = sorted(
+    map_entries = build_ranked_map(
         all_files,
-        key=lambda f: (-ranks.get(f.node_id, 0.0), -len(f.definitions), f.alias, f.path),
+        focus=args.focus,
+        max_files=args.max_files,
+        max_lines=args.max_lines,
     )
-
-    map_entries: list[dict[str, Any]] = []
-    used_lines = 0
-    for item in ranked_files:
-        if len(map_entries) >= args.max_files or used_lines >= args.max_lines:
-            break
-        remaining = args.max_lines - used_lines
-        per_file_cap = min(len(item.definitions), max(1, remaining), 25)
-        picked_defs = item.definitions[:per_file_cap]
-        used_lines += max(1, len(picked_defs))
-        map_entries.append(
-            {
-                "alias": item.alias,
-                "commit": item.commit,
-                "path": item.path,
-                "language": item.language,
-                "rank": round(ranks.get(item.node_id, 0.0), 6),
-                "in_degree": in_degree.get(item.node_id, 0),
-                "out_degree": out_degree.get(item.node_id, 0),
-                "definitions": [
-                    {"name": d.name, "kind": d.kind, "line": d.line, "signature": d.signature}
-                    for d in picked_defs
-                ],
-                "definitions_truncated": len(item.definitions) > len(picked_defs),
-            }
-        )
-
     if args.format == "text":
-        print(_render_text_map(map_entries))
+        print(render_text_map(map_entries))
     else:
         payload = {
             "repositories": repo_summaries,
@@ -682,7 +872,7 @@ def main() -> int:
             "files": map_entries,
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-    return 1 if repo_failed else 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

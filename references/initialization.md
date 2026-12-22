@@ -12,9 +12,9 @@
 2. 并行运行两个只读侦察脚本，构建全局骨架而无需盲读全部源码：
    ```bash
    python "<SKILL_DIR>/scripts/project_snapshot.py"
-   python "<SKILL_DIR>/scripts/repo_map.py" --format text --max-files 30 --max-lines 200
+   python "<SKILL_DIR>/scripts/repo_map.py" --format text --max-files 30 --max-lines 200 --cache-dir ".wiki/.cache"
    ```
-   `project_snapshot.py` 提供构建文件、语言分布、协议/头文件和二级目录分布；`repo_map.py` 基于符号引用图 + PageRank 挑出架构中心度最高的文件及函数/类签名骨架。
+   `project_snapshot.py` 提供构建文件、语言分布、协议/头文件和二级目录分布；`repo_map.py` 基于符号引用图 + PageRank 挑出架构中心度最高的文件及函数/类签名骨架（可选 `--cache-dir` 按 Git blob OID 持久化 SQLite 解析缓存，加速大仓重复索引）。
 3. 若目标处已有 Wiki 或文档，先读取并核对现有结构，避免重复建设。
 4. 提出精简的 **Wiki 目录大纲**（必含 `00-index.md`、`01-architecture.md`、`gotchas-and-decisions.md`，再挑 1~3 条最高价值主流程规划 `flows/` 或 `contracts/`），并为**每一页指定明确的目录/焦点范围（Grounding Scope）**。
 

@@ -1,0 +1,31 @@
+name: Wiki & Script Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history for Wiki staleness diff
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run script unit tests
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Verify Agent Wiki citations, links, orphans, and line drift
+        if: hashFiles('.wiki/**/*.md') != ''
+        run: python -B scripts/verify_citations.py --wiki-dir .wiki --require-frontmatter --strict
+
+      - name: Check Agent Wiki freshness against HEAD
+        if: hashFiles('.wiki/**/*.md') != ''
+        run: python -B scripts/wiki_staleness.py --wiki-dir .wiki --fail-on-stale

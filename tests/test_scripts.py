@@ -386,6 +386,181 @@ flowchart TD
         self.assertIn("mermaid", err_types)
         self.assertGreaterEqual(bad_data["summary"]["warning_count"], 1)
 
+    def test_repo_map_sqlite_oid_cache_hits_and_lazy_symbol_hydration(self) -> None:
+        cache_dir = self.root / ".wiki" / ".cache"
+
+        # First run populates SQLite blob cache (all misses)
+        proc1 = _run_script("repo_map.py", "--manifest", str(self.manifest), "--cache-dir", str(cache_dir))
+        self.assertEqual(proc1.returncode, 0, proc1.stderr)
+        data1 = json.loads(proc1.stdout)
+        self.assertTrue((cache_dir / "repo_map_cache.sqlite3").is_file())
+        for repo in data1["repositories"]:
+            self.assertEqual(repo["cache_hits"], 0)
+            self.assertGreater(repo["cache_misses"], 0)
+
+        # Second run hits cache 100%
+        proc2 = _run_script("repo_map.py", "--manifest", str(self.manifest), "--cache-dir", str(cache_dir))
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        data2 = json.loads(proc2.stdout)
+        for repo in data2["repositories"]:
+            self.assertEqual(repo["cache_misses"], 0)
+            self.assertEqual(repo["cache_hits"], repo["indexed_files"])
+
+        # Symbol query on warm cache lazily hydrates line snippets accurately
+        sym_proc = _run_script(
+            "repo_map.py",
+            "--manifest",
+            str(self.manifest),
+            "--cache-dir",
+            str(cache_dir),
+            "--symbol",
+            "SleepEvt",
+        )
+        self.assertEqual(sym_proc.returncode, 0, sym_proc.stderr)
+        sym_data = json.loads(sym_proc.stdout)
+        self.assertEqual(sym_data["queries"][0]["definition_count"], 1)
+        self.assertGreaterEqual(sym_data["queries"][0]["reference_count"], 3)
+
+        # Editing 1 file in power causes exactly 1 miss in power and 0 misses in mqtt
+        _commit_files(self.power_repo, {"src/other/helper.c": "int isolated_helper(void) { return 42; }\n"}, "bump")
+        proc3 = _run_script("repo_map.py", "--manifest", str(self.manifest), "--cache-dir", str(cache_dir))
+        self.assertEqual(proc3.returncode, 0, proc3.stderr)
+        repos3 = {r["alias"]: r for r in json.loads(proc3.stdout)["repositories"]}
+        self.assertEqual(repos3["power"]["cache_misses"], 1)
+        self.assertEqual(repos3["power"]["cache_hits"], 2)
+        self.assertEqual(repos3["mqtt"]["cache_misses"], 0)
+
+    def test_mcp_server_stdio_jsonrpc_and_tools(self) -> None:
+        wiki_dir = self.root / ".wiki"
+        (wiki_dir / "flows").mkdir(parents=True)
+        (wiki_dir / "00-index.md").write_text(
+            f"""---
+topic: index
+repos:
+  power: {self.power_sha1}
+  mqtt: {self.mqtt_sha1}
+watched_paths:
+  - power:README.md
+---
+# Project Index
+- [Sleep](flows/sleep.md)
+""",
+            encoding="utf-8",
+        )
+        (wiki_dir / "flows" / "sleep.md").write_text(
+            f"""---
+topic: sleep
+repos:
+  power: {self.power_sha1}
+  mqtt: {self.mqtt_sha1}
+watched_paths:
+  - power:src/pm/sleep_mgr.c
+---
+# Sleep Flow
+Calls `pm_enter_sleep()` at `power@{self.power_sha1}:src/pm/sleep_mgr.c:17-19`.
+""",
+            encoding="utf-8",
+        )
+
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "wiki_overview", "arguments": {}}},
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "wiki_read_page", "arguments": {"page": "flows/sleep.md"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "wiki_search", "arguments": {"query": "pm_enter_sleep"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "repo_map", "arguments": {"focus": ["isolated_helper"], "max_files": 5}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "repo_symbol", "arguments": {"symbol": "SleepEvt"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "repo_read_file",
+                    "arguments": {"alias": "power", "path": "src/pm/sleep_mgr.c", "start_line": 16, "end_line": 19},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "wiki_read_page", "arguments": {"page": "../repo-wiki.json"}},
+            },
+        ]
+        stdin_payload = "\n".join(json.dumps(req) for req in requests) + "\n"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(SCRIPTS_DIR / "mcp_server.py"),
+                "--manifest",
+                str(self.manifest),
+                "--wiki-dir",
+                str(wiki_dir),
+                "--cache-dir",
+                str(wiki_dir / ".cache"),
+            ],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        responses = {resp["id"]: resp for resp in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
+        self.assertEqual(responses[1]["result"]["serverInfo"]["name"], "repo-qa")
+        self.assertEqual(responses[2]["result"], {})
+        tool_names = {t["name"] for t in responses[3]["result"]["tools"]}
+        self.assertEqual(
+            tool_names,
+            {"wiki_overview", "wiki_read_page", "wiki_search", "repo_map", "repo_symbol", "repo_read_file"},
+        )
+
+        overview = json.loads(responses[4]["result"]["content"][0]["text"])
+        self.assertEqual(overview["staleness_summary"]["fresh"], 2)
+        self.assertIn("# Project Index", overview["index_markdown"])
+
+        page_data = json.loads(responses[5]["result"]["content"][0]["text"])
+        self.assertEqual(page_data["freshness"]["status"], "fresh")
+        self.assertIn("pm_enter_sleep", page_data["content"])
+
+        search_data = json.loads(responses[6]["result"]["content"][0]["text"])
+        self.assertEqual(search_data["hit_count"], 1)
+
+        map_text = responses[7]["result"]["content"][0]["text"]
+        self.assertTrue(map_text.startswith("power@"))
+        self.assertIn("src/other/helper.c", map_text.splitlines()[0])
+
+        sym_data = json.loads(responses[8]["result"]["content"][0]["text"])
+        self.assertEqual(sym_data["queries"][0]["definition_count"], 1)
+
+        file_text = responses[9]["result"]["content"][0]["text"]
+        self.assertIn("17: void pm_enter_sleep(SleepEvt *evt) {", file_text)
+
+        # Path traversal attempt must fail with isError=True
+        self.assertTrue(responses[10]["result"]["isError"])
+
 
 if __name__ == "__main__":
     unittest.main()
