@@ -1,14 +1,17 @@
-"""Verify source citations, frontmatter paths, and Mermaid diagram syntax in Wiki markdown."""
+"""Verify source citations, frontmatter paths, Wiki links, orphan pages, line drift, and Mermaid blocks."""
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from typing import Any
+from urllib.parse import unquote
 
 from git_common import (
     add_repo_binding_args,
@@ -27,6 +30,9 @@ CITATION_RE = re.compile(
     r"([A-Za-z0-9_.-]+)@([0-9a-fA-F]{7,40}):([^\s`\"'<>|]+?):L?(\d+)(?:-L?(\d+))?"
     r"(?=$|[\s`\"'*~,.;:)\]}>|，。；、）])"
 )
+MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+SYMBOL_TOKEN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]{2,})(?:\(\))?$")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
@@ -57,9 +63,39 @@ MERMAID_HEADERS = {
 }
 SEQ_BLOCK_OPEN_RE = re.compile(r"^(alt|opt|loop|par|critical|break|rect|box)\b")
 FLOW_UNQUOTED_PAREN_RE = re.compile(r"\[[^\]\"]*[()][^\]\"]*\]")
+EXTERNAL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+LINE_DRIFT_WINDOW = 5
 
 
-def _lint_mermaid_block(block_lines: list[str], start_line: int, page_label: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _extract_code_symbols_on_line(line: str, repo_aliases: set[str]) -> list[str]:
+    """Extract unambiguous backticked code identifiers (snake_case, CamelCase, or fn()) on a line."""
+    without_citations = CITATION_RE.sub("", line)
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for span in BACKTICK_SPAN_RE.findall(without_citations):
+        token = span.strip()
+        if not token or "/" in token or "\\" in token or ":" in token or " " in token:
+            continue
+        match = SYMBOL_TOKEN_RE.match(token)
+        if not match:
+            continue
+        ident = match.group(1)
+        if ident.casefold() in repo_aliases:
+            continue
+        has_call_parens = token.endswith("()")
+        has_underscore = "_" in ident
+        is_camel = any(c.islower() for c in ident) and any(c.isupper() for c in ident)
+        if (has_call_parens or has_underscore or is_camel) and ident not in seen:
+            seen.add(ident)
+            symbols.append(ident)
+    return symbols
+
+
+def _lint_mermaid_block(
+    block_lines: list[str],
+    start_line: int,
+    page_label: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
@@ -151,12 +187,12 @@ def _lint_mermaid_block(block_lines: list[str], start_line: int, page_label: str
 
 
 class _RepoObjectCache:
-    """Cache Git commit checks, file line counts, and path existence checks across citations."""
+    """Cache Git commit checks, file line contents, and path existence checks across citations."""
 
     def __init__(self, resolved_repos: dict[str, dict[str, Any]]) -> None:
         self.resolved_repos = resolved_repos
         self._commit_cache: dict[tuple[str, str], str | None] = {}
-        self._line_count_cache: dict[tuple[str, str, str], int | None] = {}
+        self._file_lines_cache: dict[tuple[str, str, str], list[str] | None] = {}
         self._path_exists_cache: dict[tuple[str, str, str], bool] = {}
 
     def check_commit(self, alias: str, sha: str) -> tuple[Path | None, str | None, str | None]:
@@ -190,21 +226,31 @@ class _RepoObjectCache:
             if clean == "":
                 self._path_exists_cache[cache_key] = True
             else:
-                res = run_git(root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", full_sha, "--", clean)
+                res = run_git(
+                    root,
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-r",
+                    "-z",
+                    "--name-only",
+                    full_sha,
+                    "--",
+                    clean,
+                )
                 self._path_exists_cache[cache_key] = res.returncode == 0 and bool(res.stdout.strip(b"\0"))
         return self._path_exists_cache[cache_key]
 
-    def line_count(self, alias: str, root: Path, full_sha: str, rel_path: str) -> int | None:
+    def file_lines(self, alias: str, root: Path, full_sha: str, rel_path: str) -> list[str] | None:
         clean = normalize_rel_path(rel_path)
         cache_key = (alias.casefold(), full_sha, clean)
-        if cache_key not in self._line_count_cache:
+        if cache_key not in self._file_lines_cache:
             res = run_git(root, "cat-file", "-t", f"{full_sha}:{clean}")
             if res.returncode != 0 or res.stdout.decode("utf-8", "replace").strip() != "blob":
-                self._line_count_cache[cache_key] = None
+                self._file_lines_cache[cache_key] = None
             else:
                 content = git(root, "show", f"{full_sha}:{clean}")
-                self._line_count_cache[cache_key] = len(content.splitlines())
-        return self._line_count_cache[cache_key]
+                self._file_lines_cache[cache_key] = content.splitlines()
+        return self._file_lines_cache[cache_key]
 
 
 def _verify_frontmatter(
@@ -295,18 +341,58 @@ def _verify_frontmatter(
     return fm_shas, errors, warnings
 
 
+def _check_relative_links(
+    line: str,
+    line_no: int,
+    md_file: Path,
+    base_dir: Path | None,
+    page_label: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    linked_pages: list[str] = []
+    errors: list[dict[str, Any]] = []
+    base_norm = os.path.normcase(str(base_dir.resolve())) if base_dir else None
+
+    for match in MD_LINK_RE.finditer(line):
+        raw_target = match.group(1).strip().strip("<>")
+        if not raw_target or raw_target.startswith("#") or EXTERNAL_SCHEME_RE.match(raw_target):
+            continue
+        path_part = unquote(raw_target.split("#", 1)[0].split("?", 1)[0])
+        if not path_part or not path_part.lower().endswith(".md"):
+            continue
+
+        resolved = (md_file.parent / path_part).resolve()
+        if not resolved.is_file():
+            errors.append(
+                {
+                    "page": page_label,
+                    "line": line_no,
+                    "type": "wiki_link",
+                    "link": raw_target,
+                    "message": f"Broken relative Markdown link target '{path_part}'",
+                }
+            )
+            continue
+
+        if base_dir is not None and base_norm is not None:
+            res_norm = os.path.normcase(str(resolved))
+            if res_norm == base_norm or res_norm.startswith(base_norm + os.sep):
+                linked_pages.append(resolved.relative_to(base_dir.resolve()).as_posix())
+    return linked_pages, errors
+
+
 def verify_markdown_file(
     md_file: Path,
     base_dir: Path | None,
     require_frontmatter: bool,
     cache: _RepoObjectCache,
 ) -> dict[str, Any]:
-    """Verify frontmatter, source citations, and Mermaid blocks in a single Markdown file."""
+    """Verify frontmatter, source citations, line drift, internal links, and Mermaid blocks."""
     page_label = md_file.relative_to(base_dir).as_posix() if base_dir else str(md_file)
     raw_text = md_file.read_text(encoding="utf-8")
     meta, _, fm_error = parse_frontmatter(raw_text)
 
     fm_shas, errors, warnings = _verify_frontmatter(page_label, meta, fm_error, require_frontmatter, cache)
+    repo_aliases = set(cache.resolved_repos.keys())
 
     lines = raw_text.splitlines()
     fm_end = 0
@@ -322,6 +408,8 @@ def verify_markdown_file(
     mermaid_lines: list[str] = []
     citations_checked = 0
     mermaid_blocks = 0
+    wiki_links_checked = 0
+    linked_pages: set[str] = set()
 
     for idx in range(fm_end, len(lines)):
         line_no = idx + 1
@@ -352,7 +440,17 @@ def verify_markdown_file(
                 mermaid_lines.append(line)
             continue
 
-        for match in CITATION_RE.finditer(line):
+        rel_links, link_errs = _check_relative_links(line, line_no, md_file, base_dir, page_label)
+        wiki_links_checked += len(rel_links) + len(link_errs)
+        linked_pages.update(rel_links)
+        errors.extend(link_errs)
+
+        citation_matches = list(CITATION_RE.finditer(line))
+        if not citation_matches:
+            continue
+
+        line_symbols = _extract_code_symbols_on_line(line, repo_aliases)
+        for match in citation_matches:
             citations_checked += 1
             alias, sha, rel_path, start_s, end_s = match.groups()
             start_line = int(start_s)
@@ -383,8 +481,8 @@ def verify_markdown_file(
                     }
                 )
 
-            total_lines = cache.line_count(alias, root, full_sha, rel_path)
-            if total_lines is None:
+            blob_lines = cache.file_lines(alias, root, full_sha, rel_path)
+            if blob_lines is None:
                 errors.append(
                     {
                         "page": page_label,
@@ -396,6 +494,7 @@ def verify_markdown_file(
                 )
                 continue
 
+            total_lines = len(blob_lines)
             if start_line < 1 or end_line < start_line or end_line > total_lines:
                 errors.append(
                     {
@@ -406,6 +505,26 @@ def verify_markdown_file(
                         "message": f"Line range {start_line}-{end_line} out of bounds (file has {total_lines} lines)",
                     }
                 )
+                continue
+
+            if line_symbols and len(citation_matches) == 1:
+                win_start = max(0, start_line - 1 - LINE_DRIFT_WINDOW)
+                win_end = min(total_lines, end_line + LINE_DRIFT_WINDOW)
+                window_text = "\n".join(blob_lines[win_start:win_end])
+                if not any(sym in window_text for sym in line_symbols):
+                    warnings.append(
+                        {
+                            "page": page_label,
+                            "line": line_no,
+                            "type": "line_drift",
+                            "citation": match.group(0),
+                            "symbols": line_symbols,
+                            "message": (
+                                f"None of {line_symbols} appear within +/-{LINE_DRIFT_WINDOW} lines "
+                                f"of {rel_path}:{start_line}-{end_line}"
+                            ),
+                        }
+                    )
 
     if fence_marker is not None and in_mermaid:
         errors.append(
@@ -421,13 +540,43 @@ def verify_markdown_file(
         "page": page_label,
         "citations_checked": citations_checked,
         "mermaid_blocks": mermaid_blocks,
+        "wiki_links_checked": wiki_links_checked,
+        "linked_pages": sorted(linked_pages),
         "errors": errors,
         "warnings": warnings,
     }
 
 
+def _find_orphan_pages(wiki_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    page_links = {res["page"]: res["linked_pages"] for res in wiki_results}
+    if "00-index.md" not in page_links:
+        return []
+
+    visited: set[str] = {"00-index.md"}
+    queue: deque[str] = deque(["00-index.md"])
+    while queue:
+        current = queue.popleft()
+        for nxt in page_links.get(current, []):
+            if nxt not in visited and nxt in page_links:
+                visited.add(nxt)
+                queue.append(nxt)
+
+    orphans: list[dict[str, Any]] = []
+    for page in sorted(page_links.keys()):
+        if page not in visited:
+            orphans.append(
+                {
+                    "page": page,
+                    "line": 1,
+                    "type": "orphan_page",
+                    "message": f"Page '{page}' is not reachable from 00-index.md",
+                }
+            )
+    return orphans
+
+
 def main() -> int:
-    """CLI entrypoint for verifying Wiki citations, watched_paths, and Mermaid syntax."""
+    """CLI entrypoint for verifying Wiki citations, links, orphans, line drift, and Mermaid syntax."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wiki-dir", help="Wiki root directory to scan recursively for *.md files")
     parser.add_argument("--file", action="append", help="Specific Markdown file(s) to verify")
@@ -436,28 +585,45 @@ def main() -> int:
         action="store_true",
         help="Treat missing YAML frontmatter on Markdown files as an error",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Fail with exit code 1 on warnings (line drift, orphan pages, Mermaid warnings, SHA mismatch)",
+    )
     add_repo_binding_args(parser)
     args = parser.parse_args()
 
     if not args.wiki_dir and not args.file:
         parser.error("Provide --wiki-dir and/or at least one --file to verify")
 
-    specs = load_repo_specs(parser, args.manifest, args.repo)
+    search_dirs: list[Path] = []
+    if args.wiki_dir:
+        w_dir = Path(args.wiki_dir).resolve()
+        search_dirs.extend([w_dir, w_dir.parent])
+    for raw_file in args.file or []:
+        f_parent = Path(raw_file).resolve().parent
+        search_dirs.extend([f_parent, f_parent.parent])
+
+    specs = load_repo_specs(parser, args.manifest, args.repo, auto_search_dirs=search_dirs)
     resolved_repos, repo_failed = resolve_repos(specs)
     cache = _RepoObjectCache(resolved_repos)
 
     targets: list[tuple[Path, Path | None]] = []
     seen_paths: set[Path] = set()
+    wiki_dir_resolved: Path | None = None
 
     if args.wiki_dir:
-        wiki_dir = Path(args.wiki_dir).resolve()
-        if not wiki_dir.is_dir():
+        wiki_dir_resolved = Path(args.wiki_dir).resolve()
+        if not wiki_dir_resolved.is_dir():
             parser.error(f"Wiki directory does not exist: {args.wiki_dir}")
-        for md_file in sorted(wiki_dir.rglob("*.md"), key=lambda p: p.relative_to(wiki_dir).as_posix()):
+        for md_file in sorted(
+            wiki_dir_resolved.rglob("*.md"),
+            key=lambda p: p.relative_to(wiki_dir_resolved).as_posix(),
+        ):
             resolved = md_file.resolve()
             if resolved not in seen_paths:
                 seen_paths.add(resolved)
-                targets.append((resolved, wiki_dir))
+                targets.append((resolved, wiki_dir_resolved))
 
     for raw_file in args.file or []:
         file_path = Path(raw_file).resolve()
@@ -474,10 +640,15 @@ def main() -> int:
     all_errors = [err for res in results for err in res["errors"]]
     all_warnings = [warn for res in results for warn in res["warnings"]]
 
+    if wiki_dir_resolved is not None:
+        wiki_scoped = [res for res, (_, base_dir) in zip(results, targets) if base_dir == wiki_dir_resolved]
+        all_warnings.extend(_find_orphan_pages(wiki_scoped))
+
     payload = {
         "summary": {
             "files_checked": len(results),
             "citations_checked": sum(r["citations_checked"] for r in results),
+            "wiki_links_checked": sum(r["wiki_links_checked"] for r in results),
             "mermaid_blocks_checked": sum(r["mermaid_blocks"] for r in results),
             "error_count": len(all_errors),
             "warning_count": len(all_warnings),
@@ -487,7 +658,7 @@ def main() -> int:
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
-    if repo_failed or all_errors:
+    if repo_failed or all_errors or (args.strict and all_warnings):
         return 1
     return 0
 

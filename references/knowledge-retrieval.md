@@ -1,20 +1,21 @@
 # 知识库、Wiki 与历史记录检索
 
-日常问答时，优先利用**已验证的 Agent Wiki**（如本地 `.wiki/` 或团队知识库）作为“索引地图”，再结合固定版本源码与历史记录做精确取证。
+日常问答时，优先利用**已验证的 Agent Wiki**（如本地 `.wiki/` 或团队知识库）作为“索引地图”，再结合符号图脚本、固定版本源码与历史记录做精确取证。
 
 ## 一、先查 Agent Wiki（地图优先 + 新鲜度校验）
 
 1. **读总路由表**：先打开 `00-index.md`（或工作区项目导航），用业务术语映射表把提问中的黑话/缩写转换成真实代码符号、配置键或消息标识，并按问题路由表定位候选专题页（`01-architecture.md`、`flows/*.md`、`contracts/*.md`、`gotchas-and-decisions.md`）。
 2. **先验新鲜度，再采信内容**：
-   - 本地可运行 Python 3.10+ 且目标在本地 `.wiki/` 时，先跑一次 `wiki_staleness.py`：
+   - 本地可运行 Python 3.10+ 且目标在本地 `.wiki/` 时，先跑一次 `wiki_staleness.py`（自动探测同级 `repo-wiki.json` 或单仓 Git 根目录）：
      ```bash
-     python "<SKILL_DIR>/scripts/wiki_staleness.py" --wiki-dir "<WIKI_DIR>" --manifest "<MANIFEST>"
+     python "<SKILL_DIR>/scripts/wiki_staleness.py" --wiki-dir "<WIKI_DIR>"
      ```
    - 若无法运行脚本，也可对比专题页 Frontmatter 里的 `repos` SHA 与本次回答的目标 SHA，用 `git diff --name-only <wiki_sha>..<target_sha> -- <watched_paths>` 手工检查。
    - **判断策略**：
      - 页面为 `fresh`：直接把该页的 Mermaid/逐跳路径当成“捷径地图”，按需抽检关键行或核对用户指定版本即可快速作答。
      - 页面为 `stale`：只对 `matched_files` 涉及的环节重读新版本源码并修正判断，未变动部分仍可作导航线索。
      - 页面为 `unknown_base_commit` 或 `untracked`：把 Wiki 内容当成线索而非定论，回到固定版本源码核实。
+3. **Wiki 未覆盖时先查符号图**：使用 `repo_map.py --symbol <NAME>` 一步拿到跨仓定义与引用位置，或用 `repo_map.py --focus <关键词> --format text` 按 Personalized PageRank 锁定最相关的核心模块，再定向阅读源码。
 
 ## 二、团队知识库与历史 Issue
 
@@ -25,6 +26,6 @@
 
 ## 三、找不到资料或存在冲突时
 
-- Wiki 为空、部分过期或知识库搜索无结果时，直接回退到仓库 README、固定版本源码、测试和本地 Git 历史继续回答。
+- Wiki 为空、部分过期或知识库搜索无结果时，直接回退到仓库 README、符号图、固定版本源码、测试和本地 Git 历史继续回答。
 - 权限不足、未配置或连接失败时跳过对应来源，在回答中明确区分“**本次无法访问**”与“**已查范围内未找到**”。
 - 当 Wiki/文档结论与当前实现不一致（例如文档写 30 秒，源码默认 60 秒）时，先查产品配置覆盖顺序与版本差异；若记录只显示参数变更而缺少原因说明，给出变更提交与实测值，保留原因待确认。

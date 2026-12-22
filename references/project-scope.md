@@ -1,6 +1,6 @@
 # 项目范围与跨仓追踪
 
-优先从项目根目录的 `repo-wiki.json`（参见 [Agent Wiki 规范](wiki-layout.md)）或 Agent Instructions 读取仓库清单；若当前工作区仅包含单个 Git 仓库且无显式配置，可直接将该仓作为默认单仓（别名可取仓库目录名）。工作区中的其他无关项目、源码内远端地址和子模块 URL 仅作线索。
+仓库清单按以下顺序获取：显式传入的 `--manifest` / `--repo` -> 工作区根目录或 `--wiki-dir` 上级自动探测到的 `repo-wiki.json` -> Agent Instructions 配置 -> 当前单仓 Git 根目录（自动以目录名为别名、默认 `HEAD`）。工作区中的无关项目、源码内远端地址和子模块 URL 仅作线索。
 
 ## 固定一次回答使用的版本
 
@@ -13,27 +13,27 @@
 
 指定引用不存在时标记该仓缺失，继续处理其他可用仓库。用户只给产品版本时先查已有版本映射；无法确认跨仓配套关系时，分别标明各自提交并说明组合尚待确认。
 
-## 使用本地仓库盘点脚本
+## 本地侦察与符号图脚本
 
-本地检出可用 Python 3.10+ 和 Git 运行 `project_snapshot.py`（支持 `--manifest` 或 `--repo`，`--repo` 可覆盖清单里的同名别名）：
+本地检出可用 Python 3.10+ 和 Git 运行以下只读脚本（单仓或在含 `repo-wiki.json` 的目录下可免参数直接运行；`--repo` 可覆盖清单里的同名别名）：
 
 ```bash
-python "<SKILL_DIR>/scripts/project_snapshot.py" --manifest "<PROJECT>/repo-wiki.json"
-# 或显式传参：
-python "<SKILL_DIR>/scripts/project_snapshot.py" --repo power "<POWER_ROOT>" main --repo mqtt "<MQTT_ROOT>" release/2.x
+# 1. 结构盘点（提交 SHA、语言分布、构建文件、接口/协议文件、二级目录分布）
+python "<SKILL_DIR>/scripts/project_snapshot.py"
+
+# 2. Aider 风格符号引用图 + Personalized PageRank 架构骨架（适合建档规划与聚焦取证）
+python "<SKILL_DIR>/scripts/repo_map.py" --format text --max-files 30 --max-lines 200
+python "<SKILL_DIR>/scripts/repo_map.py" --focus "sleep_mgr" --format text
+
+# 3. 跨文件 / 跨仓精确符号定义与引用查询（替代多轮盲目 git grep）
+python "<SKILL_DIR>/scripts/repo_map.py" --symbol SleepEvt --symbol pm_enter_sleep
 ```
 
-脚本会只读输出每个仓库的：
-- `commit`（解析后的完整 40 位 SHA）、`file_count`、`directories`（顶层目录）、`entry_files`（构建文件、`README.md`、`ARCHITECTURE.md`）；
-- `top_languages`（按扩展名统计文件规模，快速判断技术栈）；
-- `interface_files`（`.proto`、`.aidl`、`.thrift`、`openapi.*`、`include/` 下的公共头文件等跨仓接口线索）；
-- `directory_summary`（二级目录文件分布，解决顶层目录过多或嵌套过深时抓不住重点的问题）。
-
-退出码为 1 时读取对应仓库的 `error` 字段并保留可用部分。只读连接器或缺少 Python 时，按 [源码取证方法](source-tracing.md) 手工执行相同查询。
+`repo_map.py` 通过单次 `git cat-file --batch` 直接读取固定提交下的对象，不受工作树未提交修改影响，支持 Python（AST）、C/C++、TypeScript/JavaScript、Go、Rust、Java/Kotlin 和 Protobuf/IDL。退出码为 1 时读取对应仓库的 `error` 字段并保留可用部分；缺少 Python 时按 [源码取证方法](source-tracing.md) 手工查询。
 
 ## 验证跨仓关系
 
-1. 找到生产端的调用点和实际发送条件，记录消息 ID、Topic、接口签名或配置键。
+1. 用 `repo_map.py --symbol` 或 `git grep` 找到生产端调用点和实际发送条件，记录消息 ID、Topic、接口签名或配置键。
 2. 在协议仓或共享头文件核对定义、版本与序列化规则；到消费端查相同标识的注册、回调、处理分支及最终行为。
 3. 对照双方构建目标、平台宏、产品配置及依赖版本，区分测试替身（Mock/Fake）和实际生效实现。同名符号或目录只能作为线索。
 4. 每一跳使用 `别名@提交:路径:行号`（可附行范围如 `:42-68`）标注依据，并在回答中明确各仓完整 SHA。对端不可读时只确认到发送或接口边界。跨仓 Git 历史分别查询，使用协议版本、发布清单或关联 Issue 对齐。

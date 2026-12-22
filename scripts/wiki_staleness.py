@@ -207,7 +207,9 @@ def main() -> int:
     if not wiki_dir.is_dir():
         parser.error(f"Wiki directory does not exist: {args.wiki_dir}")
 
-    specs = load_repo_specs(parser, args.manifest, args.repo)
+    specs = load_repo_specs(
+        parser, args.manifest, args.repo, auto_search_dirs=[wiki_dir, wiki_dir.parent]
+    )
     resolved_repos, repo_failed = resolve_repos(specs)
 
     md_files = sorted(wiki_dir.rglob("*.md"), key=lambda p: p.relative_to(wiki_dir).as_posix())

@@ -1,0 +1,23 @@
+{
+  "wiki_dir": ".wiki",
+  "repositories": [
+    {
+      "alias": "power",
+      "root": "../power",
+      "ref": "main",
+      "role": "电源状态管理"
+    },
+    {
+      "alias": "protocol",
+      "root": "../protocol",
+      "ref": "v2.1",
+      "role": "跨仓消息与 IDL 定义"
+    },
+    {
+      "alias": "mqtt",
+      "root": "../mqtt",
+      "ref": "release/2.x",
+      "role": "网络重连与客户端"
+    }
+  ]
+}

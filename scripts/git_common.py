@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -16,11 +17,17 @@ SAFE_GIT_ENV = {
 }
 
 
-def run_git(repo: Path | str, *args: str, timeout: int = 45) -> subprocess.CompletedProcess[bytes]:
+def run_git(
+    repo: Path | str,
+    *args: str,
+    timeout: int = 45,
+    input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
     """Execute a read-only Git command with lazy fetching and network protocols disabled."""
     return subprocess.run(
         ["git", "--no-replace-objects", "-C", str(repo), *args],
         env={**os.environ, **SAFE_GIT_ENV},
+        input=input_bytes,
         capture_output=True,
         timeout=timeout,
     )
@@ -54,6 +61,58 @@ def commit_exists(repo: Path | str, sha: str) -> bool:
     return run_git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
 
 
+def list_tree_blobs(repo: Path | str, sha: str) -> list[tuple[str, int, str]]:
+    """Return (oid, size_bytes, rel_path) tuples for all blobs in a commit tree."""
+    raw = git(repo, "ls-tree", "-r", "-l", "-z", sha)
+    blobs: list[tuple[str, int, str]] = []
+    for entry in raw.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta_part, rel_path = entry.split("\t", 1)
+        fields = meta_part.split()
+        if len(fields) < 4 or fields[1] != "blob":
+            continue
+        try:
+            size = int(fields[3])
+        except ValueError:
+            continue
+        blobs.append((fields[2], size, rel_path))
+    return blobs
+
+
+def read_blobs_by_oids(
+    repo: Path | str,
+    oids: list[str],
+    timeout: int = 60,
+) -> dict[str, bytes]:
+    """Read multiple Git blob objects in a single cat-file --batch call."""
+    unique_oids = list(dict.fromkeys(oids))
+    if not unique_oids:
+        return {}
+    payload = ("\n".join(unique_oids) + "\n").encode("utf-8")
+    result = run_git(repo, "cat-file", "--batch", timeout=timeout, input_bytes=payload)
+    if result.returncode:
+        msg = result.stderr.decode("utf-8", "replace").strip() or "git cat-file --batch failed"
+        raise ValueError(msg)
+
+    stream = io.BytesIO(result.stdout)
+    blobs: dict[str, bytes] = {}
+    for oid in unique_oids:
+        header = stream.readline()
+        if not header:
+            break
+        parts = header.rstrip(b"\r\n").split(b" ")
+        if len(parts) < 3 or parts[1] == b"missing":
+            continue
+        obj_type = parts[1]
+        size = int(parts[2])
+        content = stream.read(size)
+        stream.read(1)  # trailing LF emitted by git cat-file --batch
+        if obj_type == b"blob":
+            blobs[oid] = content
+    return blobs
+
+
 def normalize_rel_path(path: str) -> str:
     """Normalize a repository-relative POSIX path."""
     cleaned = path.replace("\\", "/").strip()
@@ -77,20 +136,62 @@ def add_repo_binding_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _auto_discover_manifest(search_dirs: list[Path]) -> Path | None:
+    seen: set[str] = set()
+    for base in search_dirs:
+        if not base.exists():
+            continue
+        resolved = base.resolve()
+        norm = os.path.normcase(str(resolved))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        manifest = resolved / "repo-wiki.json"
+        if manifest.is_file():
+            return manifest.resolve()
+    return None
+
+
+def _auto_discover_single_repo(search_dirs: list[Path]) -> dict[str, str] | None:
+    for base in search_dirs:
+        if not base.exists():
+            continue
+        res = run_git(base, "rev-parse", "--show-toplevel")
+        if res.returncode == 0:
+            root = Path(res.stdout.decode("utf-8", "replace").strip()).resolve()
+            if root.is_dir():
+                return {"alias": root.name, "root": str(root), "ref": "HEAD"}
+    return None
+
+
 def load_repo_specs(
     parser: argparse.ArgumentParser,
     manifest_path: str | None,
     repo_args: list[list[str]] | None,
+    auto_search_dirs: list[Path] | None = None,
 ) -> list[dict[str, str]]:
-    """Merge --manifest and --repo bindings into an ordered list of repo specs."""
+    """Merge --manifest and --repo bindings, falling back to local manifest or single Git repo."""
     specs: dict[str, dict[str, str]] = {}
 
-    if manifest_path:
-        manifest_file = Path(manifest_path).resolve()
+    effective_manifest = manifest_path
+    if not effective_manifest and not repo_args:
+        candidates = [*(auto_search_dirs or []), Path.cwd()]
+        single = _auto_discover_single_repo(candidates)
+        manifest_dirs = list(candidates)
+        if single is not None:
+            manifest_dirs.append(Path(single["root"]))
+        found_manifest = _auto_discover_manifest(manifest_dirs)
+        if found_manifest is not None:
+            effective_manifest = str(found_manifest)
+        elif single is not None:
+            return [single]
+
+    if effective_manifest:
+        manifest_file = Path(effective_manifest).resolve()
         try:
             payload = json.loads(manifest_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            parser.error(f"Failed to read manifest {manifest_path}: {exc}")
+            parser.error(f"Failed to read manifest {effective_manifest}: {exc}")
         items = payload.get("repositories") if isinstance(payload, dict) else None
         if not isinstance(items, list):
             parser.error("Manifest JSON must contain a 'repositories' list")
@@ -127,7 +228,10 @@ def load_repo_specs(
         specs[key] = {**existing, "alias": clean_alias, "root": root, "ref": ref}
 
     if not specs:
-        parser.error("Provide at least one repository via --repo or --manifest")
+        parser.error(
+            "Provide at least one repository via --repo or --manifest "
+            "(or run inside a Git repository / directory containing repo-wiki.json)"
+        )
     return list(specs.values())
 
 
