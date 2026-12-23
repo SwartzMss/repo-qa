@@ -1,14 +1,14 @@
 ---
 topic: wiki-lifecycle
 repos:
-  repo-qa: 2f892970f564f916a0b783176d88fe546ba29996
+  repo-qa: 0a33d7d1fa809549c44b52ddba127a887427b715
 watched_paths:
   - repo-qa:SKILL.md
   - repo-qa:references/initialization.md
   - repo-qa:scripts/repo_map.py
   - repo-qa:scripts/wiki_staleness.py
   - repo-qa:scripts/verify_citations.py
-updated_at: 2026-12-22
+updated_at: 2026-12-23
 ---
 
 # Wiki 生命周期与问答链路
@@ -40,13 +40,13 @@ sequenceDiagram
 
 | 跳数 | 阶段 | 关键符号 | 源码位置 | 关键动作 / 条件 |
 | --- | --- | --- | --- | --- |
-| 1 | 批量读取固定提交 | `list_tree_blobs()` / `read_blobs_by_oids()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/git_common.py:64-113` | `ls-tree -l -z` 过滤大小与目录后，单次 `cat-file --batch` 读出对象 |
-| 2 | 缓存命中与符号提取 | `_index_repository()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/repo_map.py:436-526` | 若传入 `--cache-dir`，先按 `(oid, language)` 查 SQLite，仅解析未命中文件 |
-| 3 | PageRank 与聚焦排序 | `_compute_pagerank()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/repo_map.py:579-660` | 建跨仓符号引用图，按 `--focus` 调整个性化向量迭代 30 轮 |
-| 4 | 符号定义与引用查询 | `query_symbols()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/repo_map.py:675-734` | 命中缓存的文件通过 `_hydrate_lines_for_items()` 按需懒加载行内容 |
-| 5 | 过期影响判定 | `_check_repo_staleness()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/wiki_staleness.py:62-136` | 若基线提交不在本地返回 `unknown_base_commit`；否则对比 `watched_paths` |
-| 6 | 严格门禁校验 | `verify_markdown_file()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/verify_citations.py:383-547` | 校验 Frontmatter、路径行号、±5 行符号漂移、相对链接与 Mermaid |
-| 7 | 孤儿页可达性检查 | `_find_orphan_pages()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/verify_citations.py:550-575` | 从 `00-index.md` 做 BFS，标记不可达页面为 `orphan_page` |
+| 1 | 批量读取固定提交 | `list_tree_blobs()` / `read_blobs_by_oids()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/git_common.py:64-113` | `ls-tree -l -z` 过滤大小与目录后，单次 `cat-file --batch` 读出对象 |
+| 2 | 缓存命中与符号提取 | `_index_repository()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/repo_map.py:478-568` | 若传入 `--cache-dir`，先按 `(oid, language)` 查 SQLite，仅解析未命中文件 |
+| 3 | PageRank 与骨架筛选 | `_compute_pagerank()` / `_definition_priority()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/repo_map.py:621-705` | 过滤通用文件名后建符号引用图，按 `--focus` 排序并优先展示公开类型/函数 |
+| 4 | 符号定义与引用查询 | `query_symbols()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/repo_map.py:719-778` | 命中缓存的文件通过 `_hydrate_lines_for_items()` 按需懒加载行内容 |
+| 5 | 过期影响判定 | `_check_repo_staleness()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/wiki_staleness.py:62-136` | 若基线提交不在本地返回 `unknown_base_commit`；否则对比 `watched_paths` |
+| 6 | 严格门禁校验 | `verify_markdown_file()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/verify_citations.py:394-569` | 校验 Frontmatter、路径行号、±5 行符号漂移（含表格逐格）、相对链接与 Mermaid |
+| 7 | 孤儿页可达性检查 | `_find_orphan_pages()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/verify_citations.py:572-597` | 从 `00-index.md` 做 BFS，标记不可达页面为 `orphan_page` |
 
 ## 例外分支
 

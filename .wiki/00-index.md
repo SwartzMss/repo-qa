@@ -1,12 +1,12 @@
 ---
 topic: index
 repos:
-  repo-qa: 2f892970f564f916a0b783176d88fe546ba29996
+  repo-qa: 0a33d7d1fa809549c44b52ddba127a887427b715
 watched_paths:
   - repo-qa:SKILL.md
   - repo-qa:README.md
   - repo-qa:scripts/
-updated_at: 2026-12-22
+updated_at: 2026-12-23
 ---
 
 # repo-qa 项目导航
@@ -17,20 +17,20 @@ updated_at: 2026-12-22
 
 | 别名 | 职责 | 默认引用 | 基准提交 SHA | 核心入口 |
 | --- | --- | --- | --- | --- |
-| `repo-qa` | Agent Wiki 规范、只读取证/符号图/校验脚本与 stdio MCP Server | `main` | `2f892970f564f916a0b783176d88fe546ba29996` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:SKILL.md:1-15` |
+| `repo-qa` | Agent Wiki 规范、只读取证/符号图/校验脚本与 stdio MCP Server | `main` | `0a33d7d1fa809549c44b52ddba127a887427b715` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:SKILL.md:1-15` |
 
 ## 业务术语 -> 代码映射
 
 | 业务术语 / 缩写 | 代码符号 / 关键文件 | 位置线索 | 说明 |
 | --- | --- | --- | --- |
-| 只读安全 Git 封装 | `SAFE_GIT_ENV` / `run_git()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/git_common.py:13-33` | 强制 `--no-replace-objects`、禁外连、禁懒拉取、禁写锁 |
-| 仓库自动探测与清单合并 | `load_repo_specs()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/git_common.py:167-230` | 优先级 `--repo`/`--manifest` -> `repo-wiki.json` -> 单仓根目录 |
-| Frontmatter 保鲜头解析 | `parse_frontmatter()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/git_common.py:279-358` | 零依赖解析 `repos` 与 `watched_paths` |
-| Aider 风格符号图与 PageRank | `_compute_pagerank()` / `build_ranked_map()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/repo_map.py:579-660` | 纯 Python Personalized PageRank 排序核心文件 |
-| SQLite OID 解析缓存 | `_BlobParseCache` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/repo_map.py:201-280` | 按不可变 Git blob OID 缓存解析结果，跳过未改动文件 |
-| 过期检测 | `evaluate_wiki_staleness()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/wiki_staleness.py:194-221` | 基于 `git diff --name-only` 对比 `watched_paths` |
-| 严格门禁校验 | `verify_markdown_file()` / `_find_orphan_pages()` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/verify_citations.py:383-575` | 检查引用行号、行号漂移、相对链接、孤儿页与 Mermaid |
-| 本地只读 MCP Server | `RepoQaMcpServer` | `repo-qa@2f892970f564f916a0b783176d88fe546ba29996:scripts/mcp_server.py:112-348` | JSON-RPC 2.0 over stdio，暴露 6 个只读工具 |
+| 只读安全 Git 封装 | `SAFE_GIT_ENV` / `run_git()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/git_common.py:13-33` | 强制 `core.quotepath=false`、`--no-replace-objects`、禁外连/懒拉取/写锁 |
+| 仓库自动探测与清单合并 | `load_repo_specs()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/git_common.py:167-230` | 优先级 `--repo`/`--manifest` -> `repo-wiki.json` -> 单仓根目录 |
+| Frontmatter 保鲜头解析 | `parse_frontmatter()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/git_common.py:279-358` | 零依赖解析 `repos` 与 `watched_paths` |
+| Aider 风格符号图与骨架排序 | `_compute_pagerank()` / `_definition_priority()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/repo_map.py:621-705` | 纯 Python Personalized PageRank + 公开类型/API 优先的骨架筛选 |
+| SQLite OID 解析缓存 | `_BlobParseCache` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/repo_map.py:219-299` | WAL 模式按不可变 Git blob OID 缓存解析结果，跳过未改动文件 |
+| 过期检测 | `evaluate_wiki_staleness()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/wiki_staleness.py:194-221` | 基于 `git diff --name-only` 对比 `watched_paths` |
+| 严格门禁校验 | `verify_markdown_file()` / `_find_orphan_pages()` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/verify_citations.py:394-595` | 检查引用行号、行号漂移（含表格逐格）、相对链接、孤儿页与 Mermaid |
+| 本地只读 MCP Server | `RepoQaMcpServer` | `repo-qa@0a33d7d1fa809549c44b52ddba127a887427b715:scripts/mcp_server.py:114-398` | JSON-RPC 2.0 over stdio，暴露 6 个只读工具 |
 
 ## 问题路由表
 
