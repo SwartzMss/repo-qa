@@ -561,6 +561,112 @@ Calls `pm_enter_sleep()` at `power@{self.power_sha1}:src/pm/sleep_mgr.c:17-19`.
         # Path traversal attempt must fail with isError=True
         self.assertTrue(responses[10]["result"]["isError"])
 
+    def test_c_pointer_return_allman_brace_and_skeleton_priority(self) -> None:
+        c_repo = self.root / "c_lib"
+        many_macros = "\n".join(f"#define CONST_FLAG_{i} {i}" for i in range(1, 30))
+        c_header = (
+            f"{many_macros}\n"
+            "typedef struct ApiCtx {\n"
+            "    int fd;\n"
+            "} ApiCtx;\n"
+            "ApiCtx *api_connect(const char *host, int port);\n"
+        )
+        c_impl = (
+            '#include "api.h"\n'
+            "ApiCtx *api_connect(const char *host, int port)\n"
+            "{\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        _init_repo(c_repo, {"api.h": c_header, "api.c": c_impl})
+
+        snap = json.loads(_run_script("project_snapshot.py", "--repo", "clib", str(c_repo), "HEAD").stdout)
+        self.assertIn("api.h", snap["repositories"][0]["interface_files"])
+
+        sym = json.loads(
+            _run_script("repo_map.py", "--repo", "clib", str(c_repo), "HEAD", "--symbol", "api_connect").stdout
+        )
+        self.assertEqual(sym["queries"][0]["definition_count"], 2)
+
+        rmap = json.loads(
+            _run_script("repo_map.py", "--repo", "clib", str(c_repo), "HEAD", "--max-lines", "25").stdout
+        )
+        hdr = next(f for f in rmap["files"] if f["path"] == "api.h")
+        hdr_names = [d["name"] for d in hdr["definitions"]]
+        self.assertIn("ApiCtx", hdr_names)
+        self.assertIn("api_connect", hdr_names)
+
+    def test_verify_citations_table_cell_drift_and_backslash_link(self) -> None:
+        wiki_dir = self.root / ".wiki_edge"
+        wiki_dir.mkdir(parents=True)
+        page = wiki_dir / "table.md"
+        page.write_text(
+            f"""---
+topic: table
+repos:
+  power: {self.power_sha1}
+  mqtt: {self.mqtt_sha1}
+watched_paths:
+  - power:src/pm/sleep_mgr.c
+---
+# Table Drift Test
+
+- Bad Windows slash: [Sleep](flows\\sleep.md)
+
+| Item | Producer | Consumer |
+| --- | --- | --- |
+| Sleep | `pm_enter_sleep()` `power@{self.power_sha1}:src/pm/sleep_mgr.c:1-3` | `handle_sleep_evt()` `mqtt@{self.mqtt_sha1}:src/client/reconnect.c:10-12` |
+""",
+            encoding="utf-8",
+        )
+        proc = _run_script("verify_citations.py", "--file", str(page), "--manifest", str(self.manifest))
+        self.assertEqual(proc.returncode, 1)
+        data = json.loads(proc.stdout)
+        self.assertTrue(any(e["type"] == "wiki_link" and "forward slashes" in e["message"] for e in data["errors"]))
+        self.assertTrue(
+            any(w["type"] == "line_drift" and "pm_enter_sleep" in w["symbols"] for w in data["warnings"])
+        )
+
+    def test_mcp_server_handles_null_and_malformed_arguments_without_crashing(self) -> None:
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": None},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "repo_map", "arguments": {"focus": None, "max_files": None, "max_lines": "10"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "repo_map", "arguments": {"focus": "isolated_helper"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "repo_symbol", "arguments": {"symbol": None}},
+            },
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": "not-an-object"},
+            {"jsonrpc": "2.0", "id": 6, "method": "ping"},
+        ]
+        stdin_payload = "\n".join(json.dumps(req) for req in requests) + "\n"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "mcp_server.py"), "--manifest", str(self.manifest)],
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        responses = {r["id"]: r for r in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
+        self.assertFalse(responses[2]["result"]["isError"])
+        self.assertFalse(responses[3]["result"]["isError"])
+        self.assertTrue(responses[4]["result"]["isError"])
+        self.assertEqual(responses[5]["error"]["code"], -32602)
+        self.assertEqual(responses[6]["result"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

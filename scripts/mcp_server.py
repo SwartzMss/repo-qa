@@ -6,7 +6,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
+import traceback
 from typing import Any
 
 from git_common import (
@@ -140,39 +142,69 @@ class RepoQaMcpServer:
             raise ValueError(f"Wiki page not found: {rel_page}")
         return target
 
+    @staticmethod
+    def _opt_int(arguments: dict[str, Any], key: str, default: int) -> int:
+        raw = arguments.get(key)
+        if raw is None or isinstance(raw, bool):
+            return default
+        return int(raw)
+
+    @staticmethod
+    def _opt_str_list(arguments: dict[str, Any], key: str) -> list[str]:
+        raw = arguments.get(key)
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            return [raw] if raw.strip() else []
+        if isinstance(raw, list):
+            return [str(x) for x in raw if x is not None and str(x).strip()]
+        raise ValueError(f"Parameter '{key}' must be a list of strings")
+
     def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+        if not isinstance(arguments, dict):
+            return f"Error in {name}: tool arguments must be a JSON object", True
         try:
             if name == "wiki_overview":
                 return self._tool_wiki_overview(), False
             if name == "wiki_read_page":
+                if not arguments.get("page"):
+                    raise ValueError("Missing required parameter 'page'")
                 return self._tool_wiki_read_page(str(arguments["page"])), False
             if name == "wiki_search":
+                if not arguments.get("query"):
+                    raise ValueError("Missing required parameter 'query'")
                 return self._tool_wiki_search(
                     str(arguments["query"]),
-                    int(arguments.get("max_hits", 30)),
+                    self._opt_int(arguments, "max_hits", 30),
                 ), False
             if name == "repo_map":
                 return self._tool_repo_map(
-                    focus=[str(x) for x in arguments.get("focus", [])],
-                    path_prefix=[str(x) for x in arguments.get("path_prefix", [])],
-                    max_files=int(arguments.get("max_files", 25)),
-                    max_lines=int(arguments.get("max_lines", 180)),
+                    focus=self._opt_str_list(arguments, "focus"),
+                    path_prefix=self._opt_str_list(arguments, "path_prefix"),
+                    max_files=self._opt_int(arguments, "max_files", 25),
+                    max_lines=self._opt_int(arguments, "max_lines", 180),
                 ), False
             if name == "repo_symbol":
+                if not arguments.get("symbol"):
+                    raise ValueError("Missing required parameter 'symbol'")
                 return self._tool_repo_symbol(
                     str(arguments["symbol"]),
-                    max_refs=int(arguments.get("max_refs", 40)),
+                    max_refs=self._opt_int(arguments, "max_refs", 40),
                 ), False
             if name == "repo_read_file":
+                if not arguments.get("alias") or not arguments.get("path"):
+                    raise ValueError("Missing required parameter 'alias' or 'path'")
+                end_raw = arguments.get("end_line")
+                end_line = None if end_raw is None or isinstance(end_raw, bool) else int(end_raw)
                 return self._tool_repo_read_file(
                     alias=str(arguments["alias"]),
                     path=str(arguments["path"]),
                     ref=str(arguments["ref"]) if arguments.get("ref") else None,
-                    start_line=int(arguments.get("start_line", 1)),
-                    end_line=int(arguments["end_line"]) if arguments.get("end_line") is not None else None,
+                    start_line=self._opt_int(arguments, "start_line", 1),
+                    end_line=end_line,
                 ), False
             return f"Unknown tool: {name}", True
-        except (KeyError, ValueError, OSError) as exc:
+        except (KeyError, ValueError, TypeError, OSError, subprocess.TimeoutExpired) as exc:
             return f"Error in {name}: {exc}", True
 
     def _tool_wiki_overview(self) -> str:
@@ -307,45 +339,64 @@ class RepoQaMcpServer:
         msg_id = msg.get("id")
         is_notification = "id" not in msg
 
-        if method == "notifications/initialized":
-            return None
-        if method == "initialize":
-            params = msg.get("params") or {}
-            client_proto = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "protocolVersion": client_proto,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": SERVER_INFO,
-                },
-            }
-        if method == "ping":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
-        if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SPEC}}
-        if method == "tools/call":
-            params = msg.get("params") or {}
-            tool_name = str(params.get("name", ""))
-            tool_args = params.get("arguments") or {}
-            text, is_error = self.call_tool(tool_name, tool_args)
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "content": [{"type": "text", "text": text}],
-                    "isError": is_error,
-                },
-            }
+        try:
+            if method == "notifications/initialized":
+                return None
+            if method == "initialize":
+                raw_params = msg.get("params")
+                params = raw_params if isinstance(raw_params, dict) else {}
+                client_proto = str(params.get("protocolVersion") or DEFAULT_PROTOCOL_VERSION)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "protocolVersion": client_proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": SERVER_INFO,
+                    },
+                }
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+            if method == "tools/list":
+                return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SPEC}}
+            if method == "tools/call":
+                raw_params = msg.get("params")
+                if not isinstance(raw_params, dict):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+                    }
+                tool_name = str(raw_params.get("name", ""))
+                tool_args = raw_params.get("arguments")
+                if tool_args is None:
+                    tool_args = {}
+                text, is_error = self.call_tool(tool_name, tool_args)
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": is_error,
+                    },
+                }
 
-        if is_notification:
-            return None
-        return {
-            "jsonrpc": "2.0",
-            "id": msg_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
+            if is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        except Exception as exc:  # pragma: no cover - defensive stdio server boundary
+            traceback.print_exc(file=sys.stderr)
+            if is_notification:
+                return None
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32603, "message": f"Internal error: {exc}"},
+            }
 
 
 def _resolve_default_wiki_dir(

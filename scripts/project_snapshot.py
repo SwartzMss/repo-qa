@@ -56,7 +56,7 @@ def _is_interface_file(path: str) -> bool:
     suffix = Path(filename).suffix
     if suffix in INTERFACE_EXTS or filename in INTERFACE_FILENAMES:
         return True
-    if suffix in HEADER_EXTS and any(seg in API_DIR_NAMES for seg in parts[:-1]):
+    if suffix in HEADER_EXTS and (len(parts) == 1 or any(seg in API_DIR_NAMES for seg in parts[:-1])):
         return True
     return False
 

@@ -25,7 +25,7 @@ def run_git(
 ) -> subprocess.CompletedProcess[bytes]:
     """Execute a read-only Git command with lazy fetching and network protocols disabled."""
     return subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(repo), *args],
+        ["git", "-c", "core.quotepath=false", "--no-replace-objects", "-C", str(repo), *args],
         env={**os.environ, **SAFE_GIT_ENV},
         input=input_bytes,
         capture_output=True,

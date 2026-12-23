@@ -359,6 +359,17 @@ def _check_relative_links(
         path_part = unquote(raw_target.split("#", 1)[0].split("?", 1)[0])
         if not path_part or not path_part.lower().endswith(".md"):
             continue
+        if "\\" in path_part:
+            errors.append(
+                {
+                    "page": page_label,
+                    "line": line_no,
+                    "type": "wiki_link",
+                    "link": raw_target,
+                    "message": f"Use POSIX forward slashes '/' in Markdown link '{path_part}'",
+                }
+            )
+            continue
 
         resolved = (md_file.parent / path_part).resolve()
         if not resolved.is_file():
@@ -449,6 +460,7 @@ def verify_markdown_file(
         if not citation_matches:
             continue
 
+        is_table_row = line.lstrip().startswith("|")
         line_symbols = _extract_code_symbols_on_line(line, repo_aliases)
         for match in citation_matches:
             citations_checked += 1
@@ -507,20 +519,30 @@ def verify_markdown_file(
                 )
                 continue
 
-            if line_symbols and len(citation_matches) == 1:
+            drift_symbols: list[str] = []
+            if len(citation_matches) == 1:
+                drift_symbols = line_symbols
+            elif is_table_row:
+                left_bar = line.rfind("|", 0, match.start())
+                right_bar = line.find("|", match.end())
+                cell = line[left_bar + 1 : right_bar if right_bar != -1 else len(line)]
+                if len(list(CITATION_RE.finditer(cell))) == 1:
+                    drift_symbols = _extract_code_symbols_on_line(cell, repo_aliases)
+
+            if drift_symbols:
                 win_start = max(0, start_line - 1 - LINE_DRIFT_WINDOW)
                 win_end = min(total_lines, end_line + LINE_DRIFT_WINDOW)
                 window_text = "\n".join(blob_lines[win_start:win_end])
-                if not any(sym in window_text for sym in line_symbols):
+                if not any(sym in window_text for sym in drift_symbols):
                     warnings.append(
                         {
                             "page": page_label,
                             "line": line_no,
                             "type": "line_drift",
                             "citation": match.group(0),
-                            "symbols": line_symbols,
+                            "symbols": drift_symbols,
                             "message": (
-                                f"None of {line_symbols} appear within +/-{LINE_DRIFT_WINDOW} lines "
+                                f"None of {drift_symbols} appear within +/-{LINE_DRIFT_WINDOW} lines "
                                 f"of {rel_path}:{start_line}-{end_line}"
                             ),
                         }

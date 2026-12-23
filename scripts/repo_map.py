@@ -27,7 +27,7 @@ from git_common import (
     resolve_repos,
 )
 
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 
 SOURCE_EXTS: dict[str, str] = {
     ".py": "python",
@@ -134,14 +134,32 @@ BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 STRING_LIT_RE = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
 
-C_TYPE_DEF_RE = re.compile(r"^\s*(?:typedef\s+)?(struct|enum|union|class|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)")
+C_TYPE_DEF_RE = re.compile(
+    r"^\s*(?:typedef\s+)?(struct|enum|union|class|namespace)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{|final\b|:|$)"
+)
 C_MACRO_DEF_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]{2,})(?:\([^)]*\))?")
-C_FUNC_DEF_RE = re.compile(
-    r"^\s*(?:(?:static|inline|extern|virtual|constexpr|const|unsigned|signed|struct|enum)\s+)*"
-    r"[A-Za-z_][A-Za-z0-9_:*&<>]*\s+([A-Za-z_][A-Za-z0-9_~]*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:\{|;)"
+C_FUNC_HEAD_RE = re.compile(
+    r"^(?:(?:static|inline|extern|virtual|constexpr|const|unsigned|signed|volatile|struct|enum|union)\s+)*"
+    r"[A-Za-z_][A-Za-z0-9_:*&<>]*[\s*&]+([A-Za-z_][A-Za-z0-9_~]*)\s*\("
 )
 C_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]')
-C_KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "else", "do", "goto", "case"}
+C_KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "else", "do", "goto", "case", "typeof"}
+GENERIC_STEMS = {
+    "index",
+    "__init__",
+    "mod",
+    "lib",
+    "main",
+    "types",
+    "utils",
+    "util",
+    "common",
+    "config",
+    "constants",
+    "helpers",
+    "test",
+    "tests",
+}
 
 JS_DEF_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
@@ -205,6 +223,7 @@ class _BlobParseCache:
         cache_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = cache_dir / "repo_map_cache.sqlite3"
         self._conn = sqlite3.connect(str(self.db_path), timeout=15)
+        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS blob_parse (
@@ -370,9 +389,32 @@ def _extract_non_python(language: str, text: str) -> tuple[list[SymbolDef], set[
             if m_macro and not m_macro.group(1).endswith(("_H", "_H_", "_HPP", "_HPP_")):
                 _add_def(m_macro.group(1), "macro", idx)
                 continue
-            m_fn = C_FUNC_DEF_RE.match(line)
-            if m_fn and m_fn.group(1) not in C_KEYWORDS:
-                _add_def(m_fn.group(1), "function", idx)
+            # Match top-level C/C++ function definitions & prototypes (including `type *fn(` and Allman `{` on next line).
+            stripped_l = line.lstrip()
+            indent = len(line) - len(stripped_l)
+            if indent <= 4 and "(" in stripped_l and not stripped_l.startswith("#"):
+                m_fn = C_FUNC_HEAD_RE.match(stripped_l)
+                if m_fn and m_fn.group(1) not in C_KEYWORDS and "=" not in stripped_l.split("(", 1)[0]:
+                    # Confirm closing paren leads to `{` or `;` on this line or within next 4 lines.
+                    lookahead = " ".join(cleaned_lines[idx : min(len(cleaned_lines), idx + 5)])
+                    after_open = lookahead[lookahead.find("(") + 1 :]
+                    depth = 1
+                    close_pos = -1
+                    for pos, ch in enumerate(after_open):
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                            if depth == 0:
+                                close_pos = pos
+                                break
+                    if close_pos != -1:
+                        tail = after_open[close_pos + 1 :].lstrip()
+                        for kw in ("const", "noexcept", "override", "final"):
+                            if tail.startswith(kw):
+                                tail = tail[len(kw) :].lstrip()
+                        if tail.startswith("{") or tail.startswith(";"):
+                            _add_def(m_fn.group(1), "function", idx)
         elif language == "js_ts":
             m_js = JS_DEF_RE.match(line)
             if m_js:
@@ -588,7 +630,9 @@ def _compute_pagerank(
     symbol_defs: dict[str, set[tuple[str, str]]] = defaultdict(set)
     stem_files: dict[str, set[tuple[str, str]]] = defaultdict(set)
     for item in files:
-        stem_files[Path(item.path).stem.casefold()].add(item.node_id)
+        stem = Path(item.path).stem.casefold()
+        if stem not in GENERIC_STEMS:
+            stem_files[stem].add(item.node_id)
         for sym in item.definitions:
             if len(sym.name) >= 3 and sym.name.casefold() not in GENERIC_SYMBOLS:
                 symbol_defs[sym.name].add(item.node_id)
@@ -734,6 +778,23 @@ def query_symbols(files: list[IndexedFile], symbols: list[str], max_refs: int = 
     return {"queries": results}
 
 
+def _definition_priority(sym: SymbolDef) -> tuple[int, int]:
+    """Prioritize public types and API functions ahead of private helpers and macros."""
+    is_private = sym.name.startswith("_")
+    is_dunder = sym.name.startswith("__") and sym.name.endswith("__")
+    if sym.kind == "macro":
+        tier = 5
+    elif sym.kind in {"class", "struct", "interface", "trait", "enum", "union", "service", "message", "type", "record", "object"}:
+        tier = 3 if is_private else 0
+    elif sym.kind in {"function", "rpc"}:
+        tier = 3 if is_private else 1
+    elif sym.kind == "method":
+        tier = 4 if (is_dunder or is_private) else 2
+    else:
+        tier = 4
+    return (tier, sym.line)
+
+
 def build_ranked_map(
     files: list[IndexedFile],
     *,
@@ -755,7 +816,13 @@ def build_ranked_map(
             break
         remaining = max_lines - used_lines
         per_file_cap = min(len(item.definitions), max(1, remaining), 25)
-        picked_defs = item.definitions[:per_file_cap]
+        if len(item.definitions) > per_file_cap:
+            picked_defs = sorted(
+                sorted(item.definitions, key=_definition_priority)[:per_file_cap],
+                key=lambda d: d.line,
+            )
+        else:
+            picked_defs = list(item.definitions)
         used_lines += max(1, len(picked_defs))
         map_entries.append(
             {
